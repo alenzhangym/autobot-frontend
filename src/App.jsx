@@ -32,6 +32,7 @@ import DatabaseManagement from './DatabaseManagement'
 import ErpManagement from './ErpManagement'
 import ErpMetadataManagement from './ErpMetadataManagement'
 import OutboundOrderManagement from './OutboundOrderManagement'
+import ReturnOrderManagement from './ReturnOrderManagement'
 import InboundOrderManagement from './InboundOrderManagement'
 import StockDashboard from './StockDashboard'
 import PartManagement from './PartManagement'
@@ -4109,6 +4110,8 @@ const handleDeleteSession = (id) => {
             <InboundOrderManagement user={user} companies={companies} />
           ) : activeTab === 'outbound_orders' ? (
             <OutboundOrderManagement user={user} companies={companies} />
+          ) : activeTab === 'return_orders' ? (
+            <ReturnOrderManagement user={user} companies={companies} />
           ) : activeTab === 'parts' ? (
             <PartManagement user={user} companies={companies} />
           ) : activeTab === 'customers' ? (
