@@ -376,8 +376,10 @@ export default function ReturnOrderManagement({ user, companies = [] }) {
                 <Button size="small" type="primary" icon={<CheckOutlined />} loading={acting === r.returnId}>批准</Button>
               </Popconfirm>
               <Button size="small" danger onClick={() => { setActing(r.returnId); setReason(''); setRejectOpen(true) }}>驳回</Button>
-              <Button size="small" danger onClick={() => { setActing(r.returnId); setReason(''); setCancelOpen(true) }}>作废</Button>
             </>
+          )}
+          {r.status === 'APPROVED' && admin && (
+            <Button size="small" danger onClick={() => { setActing(r.returnId); setReason(''); setCancelOpen(true) }}>作废</Button>
           )}
           {r.status === 'DRAFT' && (
             <Popconfirm title="确认删除该退货草稿？" onConfirm={() => deleteRecord(r)} okText="删除" cancelText="取消">
@@ -581,11 +583,11 @@ export default function ReturnOrderManagement({ user, companies = [] }) {
       </Modal>
 
       {/* 作废 */}
-      <Modal title="作废退货单" open={cancelOpen} onCancel={() => setCancelOpen(false)}
+      <Modal title="作废已批准退货单" open={cancelOpen} onCancel={() => setCancelOpen(false)}
         onOk={() => doAction({ returnId: acting }, 'cancel', { reason })} confirmLoading={!!acting}
         okText="确认作废" okButtonProps={{ danger: true }}>
         <Alert type="warning" showIcon style={{ marginBottom: 12 }}
-          message="仅待审批的退货单可以作废；作废后单据终止，不产生库存/销售单/对账副作用。已批准的退货单不可作废。" />
+          message="作废将逆向回滚：扣回已回补库存、恢复销售单已出数量、清理红字对账单。库存不足时作废会失败。" />
         <Input.TextArea rows={3} placeholder="作废原因（可选）" value={reason} onChange={e => setReason(e.target.value)} />
       </Modal>
 
