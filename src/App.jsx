@@ -2220,6 +2220,9 @@ function App() {
       // 避免残留上一个会话的目录导致显示串错. code 会话取它的 workspaceDir, 非 code 清空.
       const targetSess = sessions.find(s => s.id === id)
       const targetIsCode = targetSess?.channel === 'code' || (!targetSess?.channel && currentChannel === 'code')
+      // 2026-12-04: wsInvalid 是"当前页面"级别的残留标记, 切会话必须重置 ——
+      // 否则上一个会话留下的"目录失效"会把目标会话的提问一起拦住(弹目录框)。
+      setWsInvalid(false)
       if (targetIsCode && targetSess?.workspaceDir) {
         setWorkspaceDir(targetSess.workspaceDir)
       } else if (!targetIsCode) {
@@ -2271,6 +2274,8 @@ function App() {
         // 2026-08-28: 非 code 会话(如 stock/general 等)没有工作目录, 清空残留的
         // 上一个会话目录, 避免顶部工作目录显示串错.
         setWorkspaceDir('')
+        // 2026-12-04: 非 code 会话不该继承任何"目录失效"标记。
+        setWsInvalid(false)
       }
 
       history = history
@@ -2441,7 +2446,15 @@ function App() {
 
   // Handle workspace selection without creating new session
   const handleWorkspaceSelect = (newDir) => {
-    if (!newDir || newDir === workspaceDir) return
+    if (!newDir) return
+    // 2026-12-04: 同目录也要清掉"失效"标记并补一次同步 —— 恢复场景下浏览路径本来就是
+    // 那个已存目录, 用户直接点「选择此目录」时旧写法在这里早退, wsInvalid 永远清不掉,
+    // 结果每发一条消息都再弹一次目录框。
+    if (newDir === workspaceDir) {
+      setWsInvalid(false)
+      syncWorkspaceTreeSilently(newDir, 'workspace-reselect')
+      return
+    }
     setWorkspaceDir(newDir)
     setWsInvalid(false)
     // Don't create new session, just update workspace for current session
@@ -2473,19 +2486,26 @@ function App() {
   }
 
   const validateWorkspaceDir = async (dirPath) => {
-    try {
-      const baseUrl = `http://localhost:${window.location.port}`
-      const res = await fetch(baseUrl + '/api/local/workspace/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: dirPath })
-      })
-      const data = await res.json()
-      return data.valid === true
-    } catch (e) {
-      console.warn('[Workspace] Validation failed:', e)
-      return false
+    const probe = async () => {
+      try {
+        const baseUrl = `http://localhost:${window.location.port}`
+        const res = await fetch(baseUrl + '/api/local/workspace/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: dirPath })
+        })
+        const data = await res.json()
+        return data.valid === true
+      } catch (e) {
+        console.warn('[Workspace] Validation failed:', e)
+        return false
+      }
     }
+    if (await probe()) return true
+    // 2026-12-04: 一次抖动(local agent 还没起 / 瞬时异常)不该被判成"目录失效" ——
+    // 那会让恢复 code 会话直接弹目录框。稍等再试一次, 两次都不行才算失效。
+    await new Promise(r => setTimeout(r, 400))
+    return probe()
   }
 
   const normalizeMessage = (msg) => {
@@ -2870,11 +2890,25 @@ function App() {
     setPendingClarify(null)
     setPendingPause(null)
 
-    // ── Block chat if workspace is invalid for code sessions ──
+    // ── code 会话工作区闸门 (2026-12-04 返工) ──
+    // 旧写法: isCodeSess && wsInvalid 就直接弹框并 return。wsInvalid 是全局残留标记
+    // (加载会话时校验失败、弹框被取消都会留下), 于是"分析当前项目架构"这类纯问答也会被拦,
+    // 消息根本发不出去, 而且每发一次弹一次。
+    // 新写法只看"本轮真需要":
+    //   · 有 workspaceDir → 清掉残留标记, 静默复验一次; 失败只告警不拦 (后端会回落
+    //     会话 metadata 里那份 workspace_dir, 见 CodeChannelAdapter#prepareEnv);
+    //   · 没有 workspaceDir → 只有本轮明确要落盘 (显式 build 锁) 才弹框要目录, 纯问答照常下发。
     const currentSession = sessions.find(s => s.id === sessionId)
     const isCodeSess = currentSession?.channel === 'code' || (!currentSession?.channel && currentChannel === 'code')
-    if (isCodeSess && wsInvalid) {
-      setIsResumingCodeSession(true)  // 现有 code session 但 workspace 无效, 选目录后只补齐, 不新建
+    if (isCodeSess && workspaceDir) {
+      if (wsInvalid) {
+        setWsInvalid(false)
+        validateWorkspaceDir(workspaceDir).then(valid => {
+          if (!valid) console.warn('[Workspace] 目录已不可读, 本轮仍按会话已存目录下发:', workspaceDir)
+        }).catch(() => {})
+      }
+    } else if (isCodeSess && !workspaceDir && codeMode === 'build') {
+      setIsResumingCodeSession(true)  // 现有 code session 但没有可用工作区, 选目录后只补齐, 不新建
       setWsPickerChannel('code')
       setShowWsPicker(true)
       return
@@ -5014,9 +5048,9 @@ const handleDeleteSession = (id) => {
       <Modal
         title="选择项目目录"
         open={showWsPicker}
-        onCancel={() => { setShowWsPicker(false); setWsPickerChannel(null); setIsChangingWorkspace(false); setIsResumingCodeSession(false) }}
+        onCancel={() => { setShowWsPicker(false); setWsPickerChannel(null); setIsChangingWorkspace(false); setIsResumingCodeSession(false); setWsInvalid(false) }}
         footer={[
-          <Button key="cancel" onClick={() => { setShowWsPicker(false); setWsPickerChannel(null); setIsChangingWorkspace(false); setIsResumingCodeSession(false) }}>取消</Button>,
+          <Button key="cancel" onClick={() => { setShowWsPicker(false); setWsPickerChannel(null); setIsChangingWorkspace(false); setIsResumingCodeSession(false); setWsInvalid(false) }}>取消</Button>,
           <Button key="ok" type="primary" onClick={() => {
             const pickedDir = wsBrowsePath
             // 四类场景分流:
