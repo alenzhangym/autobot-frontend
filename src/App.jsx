@@ -962,6 +962,32 @@ function App() {
     return '/'
   }
 
+  // 2026-12-04: 代码任务只能在**本机运行的前端**下执行。
+  //   /api/local/* 固定打 http://localhost:<当前页面端口>（见 auth.js getLocalAgentBaseUrl）。
+  //   页面从远端 IP 打开时，这个 localhost 指向用户自己的机器，本地代理并不在那里：
+  //   tree_sync / read 全部 axios "Network Error"，后端拿不到目录快照，最终会给出
+  //   "在 X 中未找到可用于分析的源码" 这种把"读不到"说成"没有源码"的错误结论。
+  const isLocalFrontend = () => {
+    if (typeof window === 'undefined') return true
+    const host = window.location.hostname
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+  }
+
+  // 本地代理探活：这是唯一权威判据。页面在本机时还要确认 sidecar 真的在
+  // （Vite 5173 场景下 Express 可能没起）；本机前端用局域网 IP 打开也能通过。
+  // 探活成功一次就记住，后续发送不再重复 ping。
+  const detectLocalAgentProblem = async () => {
+    if (localAgentOkRef.current) return null
+    try {
+      const res = await fetch(getLocalAgentBaseUrl() + '/api/local/status')
+      if (res.ok) {
+        localAgentOkRef.current = true
+        return null
+      }
+    } catch (e) { /* 落到下面的归因 */ }
+    return isLocalFrontend() ? 'agent-unreachable' : 'page-not-local'
+  }
+
   const [messages, setMessages] = useState([])
   // S6: 意图纠正浮层状态
   const [intentFloater, setIntentFloater] = useState({ open: false, query: '', predicted: '' })
@@ -1012,6 +1038,8 @@ function App() {
   const [isCancelling, setIsCancelling] = useState(false)
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [showWsPicker, setShowWsPicker] = useState(false)
+  // 2026-12-04: 代码任务不满足"本机前端 + 本地代理"时的说明弹窗；null = 关闭。
+  const [localOnlyReason, setLocalOnlyReason] = useState(null) // null | 'page-not-local' | 'agent-unreachable'
   const [wsPickerChannel, setWsPickerChannel] = useState(null)
   const [isChangingWorkspace, setIsChangingWorkspace] = useState(false)
   // 阶段5: ERP 订单表单弹窗 (收到 reply_context.formSpec 时弹出)
@@ -1066,6 +1094,8 @@ function App() {
 
   
   const liveLogActiveRef = useRef(false)
+  // 2026-12-04: 本地代理探活成功一次即记住，避免每条消息都 ping。
+  const localAgentOkRef = useRef(false)
 
   const sessionCacheRef = useRef(new Map())
 
@@ -2252,24 +2282,36 @@ function App() {
       setCurrentChannel(sessionChannel || 'general')
       if (sessionChannel === 'code' && sessionWorkspaceDir) {
         setWorkspaceDir(sessionWorkspaceDir)
-        const valid = await validateWorkspaceDir(sessionWorkspaceDir)
-        if (!valid) {
-          console.warn('[Workspace] Stored workspace is invalid:', sessionWorkspaceDir)
-          setWsInvalid(true)
-          setIsResumingCodeSession(true)  // 标记: 恢复场景, 选了目录后只补 workspace, 不新建会话
-          setWsPickerChannel('code')
-          setShowWsPicker(true)
-          loadWsBrowse(sessionWorkspaceDir)
+        const localProblem = await detectLocalAgentProblem()
+        if (localProblem) {
+          // 2026-12-04: 本地代理不可达 —— 目录校验/选择本身也依赖 /api/local，
+          // 弹了也选不出东西，直接给"请在本机启动前端"的说明（历史照常加载）。
+          setLocalOnlyReason(localProblem)
         } else {
-          setWsInvalid(false)
+          const valid = await validateWorkspaceDir(sessionWorkspaceDir)
+          if (!valid) {
+            console.warn('[Workspace] Stored workspace is invalid:', sessionWorkspaceDir)
+            setWsInvalid(true)
+            setIsResumingCodeSession(true)  // 标记: 恢复场景, 选了目录后只补 workspace, 不新建会话
+            setWsPickerChannel('code')
+            setShowWsPicker(true)
+            loadWsBrowse(sessionWorkspaceDir)
+          } else {
+            setWsInvalid(false)
+          }
         }
       } else if (sessionChannel === 'code') {
         // Code session but no workspace set - prompt user to select one
         setWsInvalid(true)
         setIsResumingCodeSession(true)
-        setWsPickerChannel('code')
-        setShowWsPicker(true)
-        loadWsBrowse(getInitialBrowsePath())
+        const localProblem = await detectLocalAgentProblem()
+        if (localProblem) {
+          setLocalOnlyReason(localProblem)
+        } else {
+          setWsPickerChannel('code')
+          setShowWsPicker(true)
+          loadWsBrowse(getInitialBrowsePath())
+        }
       } else {
         // 2026-08-28: 非 code 会话(如 stock/general 等)没有工作目录, 清空残留的
         // 上一个会话目录, 避免顶部工作目录显示串错.
@@ -2413,12 +2455,19 @@ function App() {
     </div>
   )
 
-  const startNewSession = (channelType) => {
+  const startNewSession = async (channelType) => {
     // Phase 4: 历史 erp/crm channel 自动映射到 cross (已合并)
     let ch = channelType || currentChannel
     if (LEGACY_BUSINESS_CHANNELS.includes(ch)) ch = 'cross'
     setCurrentChannel(ch)
     if (ch === 'code') {
+      // 2026-12-04: 代码任务只能在本机运行的前端下执行；本地代理不可达时先给出口提示，
+      // 不再打开注定为空的目录选择框。
+      const localProblem = await detectLocalAgentProblem()
+      if (localProblem) {
+        setLocalOnlyReason(localProblem)
+        return
+      }
       // 浏览器模式已支持 tree-sitter wasm 解析 (通过本机 agent 读文件),
       // 不再限制 code 任务入口. ParserFactory.create 内部按需选择
       // 桌面壳 LSP / 浏览器 wasm + 本机 agent.
@@ -2900,6 +2949,15 @@ function App() {
     //   · 没有 workspaceDir → 只有本轮明确要落盘 (显式 build 锁) 才弹框要目录, 纯问答照常下发。
     const currentSession = sessions.find(s => s.id === sessionId)
     const isCodeSess = currentSession?.channel === 'code' || (!currentSession?.channel && currentChannel === 'code')
+    // 2026-12-04: code 通道的执行腿在端侧 —— 页面不是本机前端、或本地代理没起时先拦下并说明。
+    // 否则后端拿不到目录快照，最后会给出"在 X 中未找到可用于分析的源码"这种假结论。
+    if (isCodeSess) {
+      const localProblem = await detectLocalAgentProblem()
+      if (localProblem) {
+        setLocalOnlyReason(localProblem)
+        return
+      }
+    }
     if (isCodeSess && workspaceDir) {
       if (wsInvalid) {
         setWsInvalid(false)
@@ -5043,6 +5101,37 @@ const handleDeleteSession = (id) => {
       />
 
       {/* F14: re-verify 进度 toast 与 issues 面板一并下线 */}
+
+      {/* ── 2026-12-04: 代码任务只允许在本机运行的前端下执行 ── */}
+      <Modal
+        title="代码任务需要在本机运行前端"
+        open={!!localOnlyReason}
+        onCancel={() => setLocalOnlyReason(null)}
+        footer={[
+          <Button key="ok" type="primary" onClick={() => setLocalOnlyReason(null)}>我知道了</Button>
+        ]}
+        width={540}
+      >
+        <div style={{ color: '#b8b1a3', fontSize: 13, lineHeight: 1.9 }}>
+          <p style={{ marginTop: 0 }}>
+            {localOnlyReason === 'agent-unreachable'
+              ? '本机前端在运行，但本地代理没有响应。'
+              : <>当前页面 <Text code style={{ fontSize: 12 }}>{window.location.host}</Text> 不是从本机前端打开的。</>}
+            代码任务要在你的电脑上读写文件、执行命令，请求固定发往
+            <Text code style={{ fontSize: 12 }}>{'http://localhost:' + window.location.port}</Text>
+            ，从这个页面打开时本地代理够不着，目录同步会失败。
+          </p>
+          <p>请在本机启动前端后，用 <Text code style={{ fontSize: 12 }}>http://localhost:3000</Text> 打开：</p>
+          <pre style={{ background: '#141414', border: '1px solid #2a2620', borderRadius: 4, padding: '8px 10px', fontSize: 12, color: '#d8d2c4' }}>
+{`cd autobot-frontend
+npm start`}
+          </pre>
+          <p style={{ marginBottom: 0 }}>
+            Windows 也可以用 <Text code style={{ fontSize: 12 }}>scripts\frontend.ps1 start</Text>。
+            后端地址沿用当前配置（仍指向服务器），不需要改。
+          </p>
+        </div>
+      </Modal>
 
       {/* ── Workspace Directory Picker for Code Sessions ── */}
       <Modal
