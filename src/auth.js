@@ -135,8 +135,12 @@ try {
 }
 
 // Create an Axios instance
+// 2026-12-04: 这里**不设** baseURL。axios 在进入请求拦截器之前就把
+// defaults.baseURL 合并进了 config.baseURL，所以旧写法 "if (!config.baseURL)"
+// 永远为假 —— 用户在登录页把后端地址从 A 改成 B 后，实例仍拿 A 发请求，
+// 页面却提示"当前页面会立即使用新地址"，表现为登录一直 Network Error /
+// 打到错的后端。基址改到拦截器里按请求解析。
 const api = axios.create({
-  baseURL: getApiBaseUrl(),
   headers: {
     'Content-Type': 'application/json',
   },
@@ -149,6 +153,8 @@ api.interceptors.request.use(
     // Only fall back to getApiBaseUrl() when the caller did NOT supply an explicit
     // per-request baseURL. The monitor panel and other local-agent callers pass
     // { baseURL: getLocalAgentBaseUrl() } and we must not clobber that.
+    // 实例没有默认 baseURL，所以这里为空即"调用方没指定"；每请求重新解析，
+    // 切换后端地址后立即生效，不需要刷新页面。
     if (!config.baseURL) {
       config.baseURL = getApiBaseUrl();
     }

@@ -1029,6 +1029,21 @@ function App() {
   // A 方案：code 会话不再需要 'plan'/'build' 二选 toggle；'auto' 表示由后端自动推断。
   // 保留 codeMode 状态变量是为未来可能的"高级用户强制锁定"留口子（UI 已不再暴露）。
   const [codeMode, setCodeMode] = useState('auto')  // 'auto' (默认) | 'plan' (强制只分析) | 'build' (强制实施)
+  // 2026-12-05: 编程任务的思考强度 → 随 /api/chat 下发 reasoning_effort。
+  // 默认 low：Qwen4 实测不显式传该字段时模型会把输出预算几乎全花在思考上，代码一个字都不出。
+  const CODE_EFFORT_STORAGE_KEY = 'code_reasoning_effort'
+  const [codeReasoningEffort, setCodeReasoningEffort] = useState(() => {
+    try {
+      const v = localStorage.getItem(CODE_EFFORT_STORAGE_KEY)
+      return (v === 'low' || v === 'medium' || v === 'high') ? v : 'low'
+    } catch (e) {
+      return 'low'
+    }
+  })
+  const handleCodeEffortChange = (v) => {
+    setCodeReasoningEffort(v)
+    try { localStorage.setItem(CODE_EFFORT_STORAGE_KEY, v) } catch (e) { /* 隐私模式忽略 */ }
+  }
   const [isLoading, setIsLoading] = useState(false)
   // [F32⑤] 卡住看门狗: 后端在途期间长时间没有任何新消息/进度 → 提示用户并提供自救入口。
   //   实证 (2026-09-29): 后端响应迟到 4m40s, 前端早已断开 → 命令从未执行 → 后端永久停在
@@ -3053,6 +3068,10 @@ function App() {
       // [返工 R3·#120] 这两个字段是一对（build→apply / plan→plan），规则收在 runtime 那一份 —— 
       //   原先这里一份、用例里手抄一份，而手抄那份**没有 execution_mode**：它绿着，产品却是两份真相。
       applyCodeMode(payload, codeMode);
+      // 2026-12-05: 编程任务显式下发思考强度（后端写进 LLM payload 的 reasoning_effort）。
+      if (isCodeSess && codeReasoningEffort) {
+        payload.reasoning_effort = codeReasoningEffort
+      }
       // 多图片附件 (数组); 兼容旧 image_base64 (首图), 后端含去重
       if (selectedImages.length > 0) {
         payload.images = selectedImages.map(i => i.base64);
@@ -4113,6 +4132,21 @@ const handleDeleteSession = (id) => {
                 <Text style={{ color: 'var(--ab-text-3)', fontSize: isMobile ? 13 : 14, fontFamily: "'Hanken Grotesk', system-ui, sans-serif", overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {activeTab === 'documents' ? t('nav.companyDocuments') : activeTab === 'academic' ? '学术分析' : activeTab === 'academic_stats' ? 'ReAct 闭环统计' : activeTab === 'llm_management' ? 'LLM 模型管理' : activeTab === 'llm_trace' ? 'ReAct 观测' : activeTab === 'sales_orders' ? '销售单管理' : activeTab === 'purchase_orders' ? '采购单管理' : activeTab === 'reconciliations' ? '对账单管理' : activeTab === 'inventory' ? '库存管理 (Admin)' : activeTab === 'profit_analysis' ? '出入库价差利润分析' : activeTab === 'audit_logs' ? '审计日志 (Admin)' : activeTab === 'plan_learning' ? '模型学习审核' : activeTab === 'crm_customers' ? 'CRM 客户管理' : activeTab === 'crm_contacts' ? 'CRM 联系人管理' : activeTab === 'crm_leads' ? 'CRM 线索管理' : activeTab === 'crm_opportunities' ? 'CRM 商机管理' : activeTab === 'crm_contracts' ? 'CRM 合同管理' : activeTab === 'crm_payment_plans' ? 'CRM 回款计划' : activeTab === 'crm_payment_records' ? 'CRM 回款记录' : activeTab === 'crm_follow_ups' ? 'CRM 跟进记录' : activeTab === 'dashboard' ? t('erp.dashboard') : activeTab === 'databases' ? t('nav.databases') : activeTab === 'monitor' ? 'autobot-monitor' : (sessions.find(s => s.id === sessionId)?.title || t('nav.newChat'))}
                 </Text>
+              )}
+              {activeTab === 'chat' && (sessions.find(s => s.id === sessionId)?.channel === 'code' || (!sessions.find(s => s.id === sessionId)?.channel && currentChannel === 'code')) && workspaceDir && !isMobile && (
+                <Tooltip title="思考强度：显式下发 reasoning_effort。编程建议「低」；复杂算法用「中」；疑难调试用「高」。不选时服务端默认容易把输出预算耗在思考上。">
+                  <Select
+                    size="small"
+                    value={codeReasoningEffort}
+                    onChange={handleCodeEffortChange}
+                    options={[
+                      { value: 'low', label: '思考·低' },
+                      { value: 'medium', label: '思考·中' },
+                      { value: 'high', label: '思考·高' }
+                    ]}
+                    style={{ width: 96, fontSize: 12 }}
+                  />
+                </Tooltip>
               )}
               {activeTab === 'chat' && (sessions.find(s => s.id === sessionId)?.channel === 'code' || (!sessions.find(s => s.id === sessionId)?.channel && currentChannel === 'code')) && workspaceDir && !isMobile && (
                 <Tag
