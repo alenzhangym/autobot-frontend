@@ -594,6 +594,30 @@ const READ_ACTIONS = new Set(['read', 'scan', 'tree_sync', 'ls', 'diff', 'search
 /** Shared cache: commandId → result string. Populated by the stream dispatcher. */
 export const streamedCmdResults = new Map()
 
+/**
+ * [B·2026-12-05] 端侧命令桥前缀：后端子代理（内层会话、无端侧执行者）把 read/search
+ * 以这个前缀的 id 广播到父会话；执行完必须立刻回写后端，唤醒阻塞等待的子代理。
+ */
+const BRIDGE_CMD_PREFIX = 'cmd-bridge-'
+
+/**
+ * [B·2026-12-05] 回写端侧命令桥结果。
+ *
+ * 与常规 [COMMAND_RESULTS] 回灌互不影响：那条走 /api/chat，这条只解除后端子代理的等待位。
+ * 失败只记日志 —— 后端会超时收口，不会把父会话拖死。
+ */
+function reportBridgeCommandResult(cmdId, result, sessionId, onLog) {
+  if (!cmdId || !String(cmdId).startsWith(BRIDGE_CMD_PREFIX)) return
+  const body = {
+    session_id: sessionId,
+    cmd_id: cmdId,
+    result: typeof result === 'string' ? result : String(result ?? ''),
+  }
+  api.post('/command-results', body)
+    .then(res => onLog?.(`[AgentCMD] bridge result sent ${cmdId} (${res.data?.status || 'ok'})\n`))
+    .catch(e => onLog?.(`[AgentCMD] bridge result failed ${cmdId}: ${e.message}\n`))
+}
+
 const streamBuffers = new Map()
 
 /**
@@ -638,6 +662,8 @@ export function tryStreamDispatch(workspaceDir, onLog, sessionId) {
             streamedCmdResults.set(cmd.id, promise)
             promise.then(r => {
               streamedCmdResults.set(cmd.id, r)
+              // [B·2026-12-05] 子代理借道下发的命令：结果要立刻回写，后端那边在同步等。
+              reportBridgeCommandResult(cmd.id, r, sessionId, onLog)
             })
             dispatched++
           }
