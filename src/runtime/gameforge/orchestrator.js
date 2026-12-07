@@ -12,7 +12,7 @@ import path from 'path';
 import { MessageBus } from './bus.js';
 import { Blackboard, ContextBuilder, RoleContextStore } from './context.js';
 import { HermesService } from './hermes.js';
-import { RolePack } from './roles.js';
+import { RolePack, applyRoleOverrides, loadRoleOverrides } from './roles.js';
 import { RunStore } from './store.js';
 import { Workspace, WorkspaceError, truncate } from './workspace.js';
 import { renderFinalReport, renderRoundReport } from './report.js';
@@ -48,6 +48,9 @@ export class Orchestrator extends EventEmitter {
     };
     this.workspace = new Workspace(config.project);
     this.pack = RolePack.load(this.config.rolePack);
+    // 用户在本项目里对角色做的设定（名称/定位/温度/交付物/章程），运行开始前叠加。
+    this.roleOverrides = loadRoleOverrides(this.workspace.root);
+    applyRoleOverrides(this.pack, this.roleOverrides);
     this.runId = config.runId || `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     this.runDir = path.join(config.outRoot, 'runs', this.runId);
     this.store = new RunStore(this.runDir);

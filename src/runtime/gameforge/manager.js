@@ -18,7 +18,7 @@ export class GameForgeManager {
 
   start({
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
-    requirePlanApproval = true, autoApprove = false, plannerMode = 'local',
+    requirePlanApproval = true, autoApprove = false, plannerMode = 'local', title = '',
     maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
   }) {
     if (!sessionId) throw new Error('sessionId is required');
@@ -64,6 +64,10 @@ export class GameForgeManager {
 
     orchestrator.on('event', (event) => this.publish(entry, event));
 
+    // 先把会话记录与用户诉求写到服务端，再开跑。
+    // 否则端侧刷新后只从服务端拉列表，本次会话（还没回传任何角色消息时）会直接消失。
+    this.ensureBackendSession(entry, title || objective || '多角色开发', objective);
+
     // 异步跑，不阻塞 HTTP 响应；状态与事件由 publish 推送。
     orchestrator.run()
       .then((state) => {
@@ -82,6 +86,67 @@ export class GameForgeManager {
       });
 
     return { runId, sessionId, project: projectDir, maxRounds };
+  }
+
+  /**
+   * 确保服务端存在本次会话记录，并把用户诉求落一条消息。
+   *
+   * 端侧刷新后会话列表只来自服务端（GET /api/sessions），所以「先跑起来、消息之后再回传」
+   * 会导致刚新建的多角色会话在刷新后消失。这里在开跑前由 sidecar 直接补建会话
+   * （服务端到服务端，不经过浏览器代理），失败时在聊天流里明确提示，不再只是 console.warn。
+   */
+  ensureBackendSession(entry, title, objective) {
+    if (!entry.backend || !entry.backend.host) return;
+    entry.mirrorChain = entry.mirrorChain.then(async () => {
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${entry.backend.token}`,
+      };
+      try {
+        const res = await fetch(`${entry.backend.host}/api/gameforge/sessions`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            id: entry.sessionId,
+            title: String(title || '多角色开发').slice(0, 50),
+            workspaceDir: entry.project,
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        this.logger.warn?.(`[gameforge] 会话记录创建失败: ${err.message}`);
+        this.publish(entry, {
+          type: 'agent',
+          round: 0,
+          phase: 'plan',
+          role: 'system',
+          roleName: '系统',
+          text: `会话记录未能写入服务端（${err.message}），刷新后本次会话可能不可见。`
+            + '请确认登录状态，以及服务端已部署包含 /api/gameforge 接口的最新版本。',
+        });
+        return;
+      }
+      if (!objective || !String(objective).trim()) return;
+      try {
+        const res = await fetch(
+          `${entry.backend.host}/api/gameforge/sessions/${encodeURIComponent(entry.sessionId)}/messages`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              role: 'user',
+              content: String(objective).trim(),
+              channel: 'gameforge',
+              workspaceDir: entry.project,
+              runId: entry.runId,
+            }),
+          },
+        );
+        if (!res.ok) this.logger.warn?.(`[gameforge] 用户诉求回传失败 HTTP ${res.status}`);
+      } catch (err) {
+        this.logger.warn?.(`[gameforge] 用户诉求回传失败: ${err.message}`);
+      }
+    });
   }
 
   /** P0-3：把用户对计划的确认/编辑/跳过/取消传给编排器。 */

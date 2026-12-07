@@ -63,6 +63,7 @@ import MessageBubble from './components/MessageBubble'
 import FlowProcessCard from './components/FlowProcessCard'
 import TurnResultCard from './components/TurnResultCard'
 import EventLogPanel from './components/EventLogPanel'
+import GameforgeRolesPanel from './components/GameforgeRolesPanel'
 import InteractivePanel from './components/InteractivePanel'
 import OrderFormModal from './components/OrderFormModal'
 import ErpQuickActions from './components/ErpQuickActions'
@@ -1059,6 +1060,8 @@ function App() {
   const [gameforgePlan, setGameforgePlan] = useState(null)
   const [gameforgePlanTasks, setGameforgePlanTasks] = useState([])
   const [gameforgeRoles, setGameforgeRoles] = useState([])
+  // 右侧角色面板的实时状态：roleId → { status, text, round }
+  const [gameforgeRoleActivity, setGameforgeRoleActivity] = useState({})
   const [gameforgePlanSubmitting, setGameforgePlanSubmitting] = useState(false)
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [showWsPicker, setShowWsPicker] = useState(false)
@@ -2942,6 +2945,7 @@ function App() {
       if (!event) return
       if (event.type === 'run.started') {
         setGameforgeRoles(Array.isArray(event.roles) ? event.roles : [])
+        setGameforgeRoleActivity({})
       } else if (event.type === 'recon') {
         const lines = [`现场侦察：${event.summary || ''}`]
         if ((event.candidates || []).length) {
@@ -2958,7 +2962,23 @@ function App() {
         setGameforgePlanTasks([])
         appendGameforgeMessage('系统', `计划已确认（第${event.round}轮）：${event.goal || ''}`)
       } else if (event.type === 'agent') {
+        if (event.role && event.role !== 'system') {
+          setGameforgeRoleActivity(prev => ({
+            ...prev,
+            [event.role]: { status: 'running', text: (event.text || '').slice(0, 120), round: event.round },
+          }))
+        }
         appendGameforgeMessage(event.roleName || event.role || '角色', event.text)
+      } else if (event.type === 'task.updated' && event.task) {
+        // 右侧角色面板：任务状态回写到负责人，done/failed 等状态立即可见。
+        setGameforgeRoleActivity(prev => ({
+          ...prev,
+          [event.task.owner]: {
+            status: event.task.status || 'running',
+            text: `第${event.round}轮 · ${event.task.title}`,
+            round: event.round,
+          },
+        }))
       } else if (event.type === 'error') {
         appendGameforgeMessage('GameForge', event.message || '运行异常')
         if (event.fatal) {
@@ -2976,6 +2996,17 @@ function App() {
           state.stopReason ? `原因：${state.stopReason}` : '',
         ]
         if ((state.caveats || []).length) lines.push(`说明：${state.caveats.slice(0, 4).join('；')}`)
+        if (Array.isArray(state.tasks) && state.tasks.length) {
+          const finalActivity = {}
+          for (const task of state.tasks) {
+            finalActivity[task.owner] = {
+              status: task.status,
+              text: `第${task.roundCreated}轮 · ${task.title}`,
+              round: task.roundCreated,
+            }
+          }
+          setGameforgeRoleActivity(finalActivity)
+        }
         appendGameforgeMessage('GameForge', lines.filter(Boolean).join('\n'))
         setIsLoading(false)
         setGameforgeRun(null)
@@ -3029,22 +3060,14 @@ function App() {
 
     const base = getLocalAgentBaseUrl()
     try {
-      // 先在后端建/更新会话记录，之后每条角色消息回传才有归属。
-      // 后端不可用时不阻断端侧编排：运行照常，只是本轮消息不落库。
-      try {
-        await api.post('/gameforge/sessions', {
-          id: sessionId,
-          title: text.slice(0, 40) || '多角色开发',
-          workspaceDir,
-        })
-      } catch (e) {
-        console.warn('[gameforge] 会话记录创建失败，本轮消息将只在端侧保留:', e.message)
-      }
+      // 会话记录由端侧在开跑前直接写入服务端（sidecar → 后端），这里不再从浏览器
+      // 调 /api/gameforge/sessions —— 该路径在本地会被代理到 sidecar 的启动接口，必然失败。
       const res = await fetch(`${base}/api/gameforge/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId,
+          title: text.slice(0, 40) || '多角色开发',
           projectDir: workspaceDir,
           maxRounds: 3,
           objective: text,
@@ -5156,12 +5179,25 @@ const handleDeleteSession = (id) => {
                 see at a glance which items remain.
                 Mobile: rendered inside a right-side Drawer toggled from the header. */}
             {activeTab === 'chat' && sessionId && (() => {
+              const sessionChannel = sessions.find(s => s.id === sessionId)?.channel || currentChannel
+              const isGameforgeSession = sessionChannel === 'gameforge'
               const rightPanelInner = (
                 <>
-                <InteractivePanel sessionId={sessionId} />
-                {/* P3: 事件溯源/步骤流 — 2026-10-13 从顶栏挪进来: 顶栏一行放不下整条列表,
-                    时间列 52px 把 "11:10:43" 裁成 "1:10:43", 用户读不到步骤。右栏 320px 且整栏可滚。 */}
-                <EventLogPanel sessionId={sessionId} />
+                {isGameforgeSession ? (
+                  /* 多角色开发：右侧只展示角色列表（点击进入角色设定），不再展示步骤流。 */
+                  <GameforgeRolesPanel
+                    workspaceDir={workspaceDir}
+                    liveRoles={gameforgeRoles}
+                    activity={gameforgeRoleActivity}
+                  />
+                ) : (
+                  <>
+                    <InteractivePanel sessionId={sessionId} />
+                    {/* P3: 事件溯源/步骤流 — 2026-10-13 从顶栏挪进来: 顶栏一行放不下整条列表,
+                        时间列 52px 把 "11:10:43" 裁成 "1:10:43", 用户读不到步骤。右栏 320px 且整栏可滚。 */}
+                    <EventLogPanel sessionId={sessionId} />
+                  </>
+                )}
                 {/* 阶段5: ERP 订单表单弹窗 — 收到 reply_context.formSpec 时弹出 */}
                 <OrderFormModal
           open={orderFormOpen}
@@ -5353,7 +5389,7 @@ const handleDeleteSession = (id) => {
                   open={mobilePanelOpen}
                   onClose={() => setMobilePanelOpen(false)}
                   width="85%"
-                  title="Interactive"
+                  title={isGameforgeSession ? '角色' : 'Interactive'}
                   styles={{ body: { padding: 0, background: '#0a0a0a', overflowY: 'auto' }, header: { background: 'var(--ab-bg-1)', borderBottom: '1px solid var(--ab-line)' } }}
                 >
                   {rightPanelInner}

@@ -3,7 +3,13 @@
  *
  * 原型（gameforge/role_packs/gamedev）以 JSON + Markdown 落在仓库里；端侧打包后
  * 无法保证这些资源文件随包分发，因此章程直接内联，避免运行期依赖 fs 读资源。
+ *
+ * 用户对角色做的「设定」以项目级覆盖文件落盘（<project>/.gameforge/role-overrides.json），
+ * 每次启动编排时叠加到角色包上，不改动内置模板。
  */
+
+import fs from 'fs';
+import path from 'path';
 
 const PRODUCER_CHARTER = `你负责整支小队的节奏与收口，不亲自做具体设计或实现。
 
@@ -220,3 +226,73 @@ export class RolePack {
 export function listRolePacks() {
   return Object.values(ROLE_PACKS).map((p) => ({ id: p.id, name: p.name, description: p.description }));
 }
+
+/** 角色设定覆盖文件（项目级，随项目走，不写源码、不进 git 之外的目录）。 */
+export const ROLE_OVERRIDES_REL = '.gameforge/role-overrides.json';
+
+export function roleOverridesPath(projectDir) {
+  return path.join(projectDir, ROLE_OVERRIDES_REL);
+}
+
+export function loadRoleOverrides(projectDir) {
+  const empty = { roles: {}, charters: {} };
+  if (!projectDir) return empty;
+  try {
+    const file = roleOverridesPath(projectDir);
+    if (!fs.existsSync(file)) return empty;
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    return {
+      roles: data && typeof data.roles === 'object' && data.roles ? data.roles : {},
+      charters: data && typeof data.charters === 'object' && data.charters ? data.charters : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** 把项目级覆盖叠加到角色包上（名称/定位/温度/交付物/章程）。 */
+export function applyRoleOverrides(pack, overrides) {
+  if (!pack || !overrides) return pack;
+  for (const [roleId, patch] of Object.entries(overrides.roles || {})) {
+    const role = pack.roles[roleId];
+    if (!role || !patch || typeof patch !== 'object') continue;
+    if (typeof patch.name === 'string' && patch.name.trim()) role.name = patch.name.trim();
+    if (typeof patch.title === 'string') role.title = patch.title.trim();
+    if (Number.isFinite(Number(patch.temperature))) {
+      role.temperature = Math.min(1, Math.max(0, Number(patch.temperature)));
+    }
+    if (Array.isArray(patch.deliverables)) {
+      role.deliverables = patch.deliverables.map((item) => String(item).trim()).filter(Boolean);
+    }
+  }
+  for (const [roleId, charter] of Object.entries(overrides.charters || {})) {
+    if (pack.roles[roleId] && typeof charter === 'string') pack.charters[roleId] = charter;
+  }
+  return pack;
+}
+
+/** 保存单个角色的设定，返回叠加后的角色与章程。 */
+export function saveRoleOverride(projectDir, input, packName = 'gamedev') {
+  if (!projectDir) throw new RolePackError('缺少项目目录');
+  const roleId = String(input?.id || '').trim();
+  const pack = RolePack.load(packName);
+  if (!pack.roles[roleId]) throw new RolePackError(`角色不存在: ${roleId || '(空)'}`);
+
+  const overrides = loadRoleOverrides(projectDir);
+  overrides.roles[roleId] = {
+    name: typeof input.name === 'string' ? input.name.trim() : undefined,
+    title: typeof input.title === 'string' ? input.title.trim() : undefined,
+    temperature: Number.isFinite(Number(input.temperature)) ? Number(input.temperature) : undefined,
+    deliverables: Array.isArray(input.deliverables)
+      ? input.deliverables.map((item) => String(item).trim()).filter(Boolean)
+      : undefined,
+  };
+  if (typeof input.charter === 'string') overrides.charters[roleId] = input.charter;
+
+  const file = roleOverridesPath(projectDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(overrides, null, 2), 'utf-8');
+  applyRoleOverrides(pack, overrides);
+  return { role: pack.roles[roleId], charter: pack.charter(roleId) };
+}
+

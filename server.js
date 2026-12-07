@@ -22,6 +22,10 @@ import {
 } from './src/runtime/defenderExclusions.js';
 // 端侧多角色开发（GameForge）：与 code 任务同级的本地 Agent 能力。
 import { gameForgeManager } from './src/runtime/gameforge/manager.js';
+// 角色设定：项目级覆盖（<project>/.gameforge/role-overrides.json），供右侧角色面板查看/编辑。
+import {
+  RolePack, RolePackError, applyRoleOverrides, loadRoleOverrides, saveRoleOverride,
+} from './src/runtime/gameforge/roles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2616,6 +2620,7 @@ app.post('/api/gameforge/sessions', (req, res) => {
       projectDir,
       maxRounds: Math.min(Math.max(Number(body.maxRounds) || 3, 1), 10),
       objective: typeof body.objective === 'string' ? body.objective : '',
+      title: typeof body.title === 'string' ? body.title : '',
       hermes: gameForgeHermesConfig(body),
       backend: { host: body.backendHost, token: body.token },
       // P0-3：默认需要用户确认计划；AUTOBOT_GAMEFORGE_AUTO_APPROVE=1 或显式 autoApprove 可跳过。
@@ -2644,6 +2649,47 @@ app.post('/api/gameforge/sessions/:id/plan-decision', (req, res) => {
   if (!result.ok) return res.status(409).json(result);
   console.log(`[GameForge] plan decision action=${result.action} session=${req.params.id}`);
   return res.json({ status: 'success', ...result });
+});
+
+// ── 角色列表与角色设定（多角色开发右侧面板） ──────────────────────────────
+// 角色元数据来自内置角色包；用户改动以项目级覆盖文件保存，启动编排时叠加。
+app.get('/api/gameforge/roles', (req, res) => {
+  const projectDir = typeof req.query.projectDir === 'string' ? req.query.projectDir.trim() : '';
+  try {
+    const pack = RolePack.load();
+    if (projectDir && fs.existsSync(projectDir) && fs.statSync(projectDir).isDirectory()) {
+      applyRoleOverrides(pack, loadRoleOverrides(projectDir));
+    }
+    return res.json({
+      status: 'success',
+      pack: {
+        id: pack.id,
+        name: pack.name,
+        description: pack.description,
+        workflow: pack.workflow,
+      },
+      roles: pack.roleIds.map((id) => ({ ...pack.roles[id], charter: pack.charter(id) })),
+    });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+app.post('/api/gameforge/roles', (req, res) => {
+  const { projectDir, role } = req.body || {};
+  const dir = typeof projectDir === 'string' ? projectDir.trim() : '';
+  if (!dir) return res.status(400).json({ status: 'error', message: 'projectDir is required' });
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    return res.status(400).json({ status: 'error', message: `项目目录不存在: ${dir}` });
+  }
+  try {
+    const saved = saveRoleOverride(dir, role || {});
+    console.log(`[GameForge] role override saved: ${saved.role.id} project=${dir}`);
+    return res.json({ status: 'success', role: saved.role, charter: saved.charter });
+  } catch (err) {
+    const code = err instanceof RolePackError ? 400 : 500;
+    return res.status(code).json({ status: 'error', message: err.message });
+  }
 });
 
 app.get('/api/gameforge/sessions/:id', (req, res) => {
