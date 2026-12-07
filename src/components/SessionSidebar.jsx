@@ -52,6 +52,11 @@ export default function SessionSidebar({
     const stockChat = ALL_CHANNELS.find(ch => ch.key === 'stock')
     if (stockChat) CHANNELS.push(stockChat)
   }
+  // 多角色开发（gameforge）跟随"代码任务"能力：有 code 通道即开放，不单独授权。
+  if (CHANNELS.some(ch => ch.key === 'code') && !CHANNELS.some(ch => ch.key === 'gameforge')) {
+    const gameforgeChannel = ALL_CHANNELS.find(ch => ch.key === 'gameforge')
+    if (gameforgeChannel) CHANNELS.push(gameforgeChannel)
+  }
 
   // Phase 4: erp/crm 合并为 cross, 管理菜单入口在 cross 可用时都显示
   const hasErpChannel = CHANNELS.some(ch => ch.key === 'cross');

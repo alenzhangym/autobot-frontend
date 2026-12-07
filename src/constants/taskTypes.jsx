@@ -28,6 +28,7 @@ import {
   ReadOutlined,
   EditOutlined,
   StockOutlined,
+  TeamOutlined,
 } from '@ant-design/icons';
 
 // 任务类型 key（与后端 TaskType 枚举值完全一致）
@@ -74,6 +75,22 @@ export const CHANNELS = [
     subType: 'analysis',
     capabilities: ['代码扫描', '依赖分析', '问题检测', '修复建议'],
     agentNames: ['CodeAnalysisAgent', 'CodeAgent', 'CodeValidatorAgent'],
+  },
+  // 2026-12-07: 多角色开发（GameForge）— 端侧 Agent，与"代码任务"同级。
+  // 只在本机客户端（本地代理可达）且具备代码能力时可用；新建会话必须选择目标项目目录，
+  // 之后按角色分工跑连续轮次，角色间通讯以消息记录形式留在会话里。
+  {
+    key: 'gameforge',
+    label: '多角色开发',
+    desc: '多角色协作，按轮次持续优化本地项目',
+    icon: '🎮',
+    antIcon: <TeamOutlined />,
+    taskType: null,
+    subType: null,
+    localOnly: true,
+    hideInCompanyConfig: true, // 权限跟随 code 通道，不在公司频道勾选中单列
+    capabilities: ['角色分工', '连续轮次', '共享决策黑板', '角色间通讯记录'],
+    agentNames: ['GameForgeOrchestrator'],
   },
   {
     key: 'database_analysis',

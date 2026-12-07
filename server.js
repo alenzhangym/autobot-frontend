@@ -20,6 +20,8 @@ import {
   READ_EXCLUSIONS_SCRIPT, isCovered, missingProjects, loadProjects,
   registerProject, buildAddScript, buildElevateScript, parseExclusionsJson,
 } from './src/runtime/defenderExclusions.js';
+// 端侧多角色开发（GameForge）：与 code 任务同级的本地 Agent 能力。
+import { gameForgeManager } from './src/runtime/gameforge/manager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2576,6 +2578,107 @@ app.post('/api/monitor/test-trigger', async (req, res) => {
   });
   setImmediate(() => monitorService._processIssue(issue).catch(e => console.error(`[Monitor] test-trigger error: ${e.message}`)));
   res.json({ ok: true, issueId: issue.id });
+});
+
+// ── 端侧多角色开发（GameForge）─────────────────────────────────────────────
+// 与 code 任务同级：只在本机客户端、且本机有代码能力时可用。
+// 会话即一个 chat sessionId；同一会话同一时刻只允许一个运行。
+//
+// 每个角色都调用**本机 hermes**，模型由 hermes 自身配置决定，这里不配置模型。
+// mode=cli（默认）走本机可执行文件；mode=http 仅用于本机已有 hermes serve；
+// mode=mock 是显式联调开关（产出为演示模板）。
+function gameForgeHermesConfig(body) {
+  const override = body && typeof body.hermes === 'object' ? body.hermes : {};
+  const mode = override.mode || process.env.AUTOBOT_GAMEFORGE_MODE || 'cli';
+  return {
+    mode,
+    // 一次性模式：每个角色起一次 hermes，只取最终回答；模型由 hermes 自身配置决定。
+    command: override.command || process.env.AUTOBOT_HERMES_COMMAND || 'hermes --in {project} -z',
+    apiUrl: override.apiUrl || process.env.AUTOBOT_HERMES_API_URL || '',
+    apiKey: override.apiKey || process.env.AUTOBOT_HERMES_API_KEY || '',
+    timeoutSec: Number(override.timeoutSec || process.env.AUTOBOT_HERMES_TIMEOUT_SEC || 600),
+  };
+}
+
+app.post('/api/gameforge/sessions', (req, res) => {
+  const body = req.body || {};
+  const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+  const projectDir = typeof body.projectDir === 'string' ? body.projectDir.trim() : '';
+  if (!sessionId) return res.status(400).json({ error: 'sessionId is required' });
+  if (!projectDir) return res.status(400).json({ error: 'projectDir is required' });
+  if (!fs.existsSync(projectDir)) return res.status(400).json({ error: `目录不存在: ${projectDir}` });
+
+  try {
+    const result = gameForgeManager.start({
+      sessionId,
+      projectDir,
+      maxRounds: Math.min(Math.max(Number(body.maxRounds) || 3, 1), 10),
+      objective: typeof body.objective === 'string' ? body.objective : '',
+      hermes: gameForgeHermesConfig(body),
+      backend: { host: body.backendHost, token: body.token },
+    });
+    if (result.error) return res.status(409).json(result);
+    console.log(`[GameForge] started run=${result.runId} session=${sessionId} project=${projectDir}`);
+    return res.json({ status: 'success', ...result });
+  } catch (err) {
+    console.error('[GameForge] start failed:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/gameforge/sessions/:id', (req, res) => {
+  const snapshot = gameForgeManager.snapshot(req.params.id);
+  if (!snapshot) return res.status(404).json({ error: 'run not found' });
+  res.json(snapshot);
+});
+
+// SSE：先回放已产生的事件，再推送后续事件；运行结束后自动收尾。
+app.get('/api/gameforge/sessions/:id/events', (req, res) => {
+  const { id } = req.params;
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(': connected\n\n');
+
+  let closed = false;
+  const send = (event) => {
+    if (closed) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+  const unsubscribe = gameForgeManager.subscribe(id, send, { replay: req.query.replay !== '0' });
+  if (!unsubscribe) {
+    send({ type: 'error', message: 'run not found', fatal: true });
+    res.end();
+    return;
+  }
+
+  const heartbeat = setInterval(() => {
+    if (!closed) res.write(': ping\n\n');
+  }, 15000);
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+    try { res.end(); } catch { /* ignore */ }
+  };
+  req.on('close', cleanup);
+  req.on('aborted', cleanup);
+
+  // 运行已结束的会话：回放完就关，避免挂住一个永远没有新事件的连接。
+  const info = gameForgeManager.get(id);
+  if (info && info.status !== 'running') {
+    setTimeout(cleanup, 50);
+  }
+});
+
+app.post('/api/gameforge/sessions/:id/stop', (req, res) => {
+  const result = gameForgeManager.stop(req.params.id);
+  res.json(result);
 });
 
 // 提供 React 编译后的静态文件服务

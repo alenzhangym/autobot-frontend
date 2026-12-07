@@ -1051,6 +1051,10 @@ function App() {
   const [turnStuck, setTurnStuck] = useState(false)
   // [F18-4] 取消在途任务: 已发出取消请求、等后端收尾 (防重复点击, 也给用户明确反馈)
   const [isCancelling, setIsCancelling] = useState(false)
+  // 端侧多角色开发（gameforge）：当前会话的运行状态 + SSE 连接。
+  // 运行在本地 sidecar 里，页面只负责订阅事件并把角色消息追加到消息流。
+  const [gameforgeRun, setGameforgeRun] = useState(null) // { runId, status } | null
+  const gameforgeEsRef = useRef(null)
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [showWsPicker, setShowWsPicker] = useState(false)
   // 2026-12-04: 代码任务不满足"本机前端 + 本地代理"时的说明弹窗；null = 关闭。
@@ -2264,7 +2268,9 @@ function App() {
       // 2026-08-28: 切换会话时(即使命中缓存)也要把顶部工作目录同步为目标会话真实目录,
       // 避免残留上一个会话的目录导致显示串错. code 会话取它的 workspaceDir, 非 code 清空.
       const targetSess = sessions.find(s => s.id === id)
-      const targetIsCode = targetSess?.channel === 'code' || (!targetSess?.channel && currentChannel === 'code')
+      // 2026-12-07: gameforge 与 code 同属端侧会话，同样要恢复目标项目目录。
+      const targetIsCode = targetSess?.channel === 'code' || targetSess?.channel === 'gameforge'
+        || (!targetSess?.channel && (currentChannel === 'code' || currentChannel === 'gameforge'))
       // 2026-12-04: wsInvalid 是"当前页面"级别的残留标记, 切会话必须重置 ——
       // 否则上一个会话留下的"目录失效"会把目标会话的提问一起拦住(弹目录框)。
       setWsInvalid(false)
@@ -2293,9 +2299,10 @@ function App() {
       const sessionChannel = res.data.channel
       const sessionWorkspaceDir = res.data.workspaceDir
 
-      // ── Restore session metadata and validate workspace for code sessions ──
+      // ── Restore session metadata and validate workspace for local (code/gameforge) sessions ──
+      const isLocalWsSess = sessionChannel === 'code' || sessionChannel === 'gameforge'
       setCurrentChannel(sessionChannel || 'general')
-      if (sessionChannel === 'code' && sessionWorkspaceDir) {
+      if (isLocalWsSess && sessionWorkspaceDir) {
         setWorkspaceDir(sessionWorkspaceDir)
         const localProblem = await detectLocalAgentProblem()
         if (localProblem) {
@@ -2308,22 +2315,22 @@ function App() {
             console.warn('[Workspace] Stored workspace is invalid:', sessionWorkspaceDir)
             setWsInvalid(true)
             setIsResumingCodeSession(true)  // 标记: 恢复场景, 选了目录后只补 workspace, 不新建会话
-            setWsPickerChannel('code')
+            setWsPickerChannel(sessionChannel)
             setShowWsPicker(true)
             loadWsBrowse(sessionWorkspaceDir)
           } else {
             setWsInvalid(false)
           }
         }
-      } else if (sessionChannel === 'code') {
-        // Code session but no workspace set - prompt user to select one
+      } else if (isLocalWsSess) {
+        // 本地会话但没有工作目录 - prompt user to select one
         setWsInvalid(true)
         setIsResumingCodeSession(true)
         const localProblem = await detectLocalAgentProblem()
         if (localProblem) {
           setLocalOnlyReason(localProblem)
         } else {
-          setWsPickerChannel('code')
+          setWsPickerChannel(sessionChannel)
           setShowWsPicker(true)
           loadWsBrowse(getInitialBrowsePath())
         }
@@ -2475,9 +2482,10 @@ function App() {
     let ch = channelType || currentChannel
     if (LEGACY_BUSINESS_CHANNELS.includes(ch)) ch = 'cross'
     setCurrentChannel(ch)
-    if (ch === 'code') {
+    if (ch === 'code' || ch === 'gameforge') {
       // 2026-12-04: 代码任务只能在本机运行的前端下执行；本地代理不可达时先给出口提示，
       // 不再打开注定为空的目录选择框。
+      // 2026-12-07: 多角色开发（gameforge）同为端侧能力，判据与流程一致：必须选目标项目目录。
       const localProblem = await detectLocalAgentProblem()
       if (localProblem) {
         setLocalOnlyReason(localProblem)
@@ -2507,6 +2515,28 @@ function App() {
       body: JSON.stringify({ path: workspaceDir }),
     }).catch(() => {})
   }, [workspaceDir])
+
+  // 端侧多角色开发：切回会话时若 sidecar 里仍有运行中的任务，重新挂上事件流，
+  // 避免"切走再切回来就看不到后续角色消息"。
+  useEffect(() => {
+    if (!sessionId || gameforgeEsRef.current) return
+    const sess = sessions.find(s => s.id === sessionId)
+    const ch = sess?.channel || currentChannel
+    if (ch !== 'gameforge') return
+    let cancelled = false
+    fetch(`${getLocalAgentBaseUrl()}/api/gameforge/sessions/${encodeURIComponent(sessionId)}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(info => {
+        if (cancelled || !info || info.status !== 'running' || gameforgeEsRef.current) return
+        setGameforgeRun({ runId: info.runId, status: 'running' })
+        setIsLoading(true)
+        // 历史消息已从服务端加载过；这里只接后续事件，避免回放造成重复气泡。
+        subscribeGameforgeEvents(sessionId, { replay: false })
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, currentChannel, sessions.length])
 
   // Handle workspace selection without creating new session
   const handleWorkspaceSelect = (newDir) => {
@@ -2877,6 +2907,133 @@ function App() {
     }
   }
 
+  // ── 端侧多角色开发（gameforge）──────────────────────────────────────────
+  // 与 code 任务同级：执行腿在本机 sidecar，服务端只负责把交互内容留成消息记录。
+  const closeGameforgeStream = () => {
+    if (gameforgeEsRef.current) {
+      try { gameforgeEsRef.current.close() } catch (e) { /* ignore */ }
+      gameforgeEsRef.current = null
+    }
+  }
+
+  const appendGameforgeMessage = (roleName, text) => {
+    if (!text) return
+    setMessages(prev => [...prev, {
+      id: nextMsgId(),
+      role: 'assistant',
+      content: `【${roleName}】${text}`,
+    }])
+  }
+
+  const subscribeGameforgeEvents = (targetId = sessionId, { replay = true } = {}) => {
+    closeGameforgeStream()
+    const base = getLocalAgentBaseUrl()
+    const qs = replay ? '' : '?replay=0'
+    const es = new EventSource(`${base}/api/gameforge/sessions/${encodeURIComponent(targetId)}/events${qs}`)
+    gameforgeEsRef.current = es
+    es.onmessage = (e) => {
+      let event = null
+      try { event = JSON.parse(e.data) } catch (err) { return }
+      if (!event) return
+      if (event.type === 'agent') {
+        appendGameforgeMessage(event.roleName || event.role || '角色', event.text)
+      } else if (event.type === 'error') {
+        appendGameforgeMessage('GameForge', event.message || '运行异常')
+        if (event.fatal) {
+          setIsLoading(false)
+          setGameforgeRun(null)
+          closeGameforgeStream()
+        }
+      } else if (event.type === 'run.finished') {
+        const state = event.state || {}
+        const lines = [
+          `运行结束 · 状态 ${state.status || '-'}`,
+          `轮次 ${state.roundsCompleted ?? 0}/${state.maxRounds ?? '-'}，产出 ${(state.artifacts || []).length} 份`,
+          state.stopReason ? `原因：${state.stopReason}` : '',
+        ]
+        if ((state.caveats || []).length) lines.push(`说明：${state.caveats.slice(0, 4).join('；')}`)
+        appendGameforgeMessage('GameForge', lines.filter(Boolean).join('\n'))
+        setIsLoading(false)
+        setGameforgeRun(null)
+        closeGameforgeStream()
+      }
+    }
+    es.onerror = () => {
+      // 运行结束的会话回放完服务端会主动关闭连接，这里只做兜底收尾。
+      if (gameforgeEsRef.current === es) {
+        closeGameforgeStream()
+        setIsLoading(false)
+        setGameforgeRun(null)
+      }
+    }
+  }
+
+  /**
+   * 发送一条多角色开发指令：把用户诉求当作本轮目标交给端侧编排器，
+   * 跑「计划 → 执行 → 评审 → 决策」连续轮次，角色消息实时追加到消息流。
+   */
+  const runGameforgeTurn = async (text) => {
+    const localProblem = await detectLocalAgentProblem()
+    if (localProblem) {
+      setLocalOnlyReason(localProblem)
+      return
+    }
+    if (!workspaceDir) {
+      setIsResumingCodeSession(true)
+      setWsPickerChannel('gameforge')
+      setShowWsPicker(true)
+      loadWsBrowse(getInitialBrowsePath())
+      return
+    }
+
+    setInput('')
+    setIsLoading(true)
+    setIsCancelling(false)
+    setMessages(prev => [...prev, { id: nextMsgId(), role: 'user', content: text }])
+    if (!sessions.find(s => s.id === sessionId)) {
+      setSessions(prev => [{
+        id: sessionId,
+        title: text.slice(0, 30) || '多角色开发',
+        channel: 'gameforge',
+        timestamp: new Date().toISOString(),
+      }, ...prev])
+    }
+
+    const base = getLocalAgentBaseUrl()
+    try {
+      // 先在后端建/更新会话记录，之后每条角色消息回传才有归属。
+      await api.post('/gameforge/sessions', {
+        id: sessionId,
+        title: text.slice(0, 40) || '多角色开发',
+        workspaceDir,
+      })
+      const res = await fetch(`${base}/api/gameforge/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          projectDir: workspaceDir,
+          maxRounds: 3,
+          objective: text,
+          backendHost: getBackendHost(),
+          token: (() => { try { return localStorage.getItem('token') || '' } catch (e) { return '' } })(),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.error || '端侧编排器启动失败')
+      }
+      setGameforgeRun({ runId: data.runId, status: 'running' })
+      subscribeGameforgeEvents()
+    } catch (e) {
+      setMessages(prev => [...prev, {
+        id: nextMsgId(), role: 'error', content: `多角色开发启动失败: ${e.message}`,
+      }])
+      setIsLoading(false)
+      setGameforgeRun(null)
+    }
+  }
+
   /**
    * [F18-4] 任务开始后取消。后端 POST /react/session/{id}/cancel 做三件事:
    * 置会话取消标志、abort 在途模型请求 (关 socket → 推理端侧随即 abort, 不再占队列/显存)、
@@ -2888,6 +3045,19 @@ function App() {
    */
   const cancelRunningTask = async () => {
     if (!sessionId || isCancelling) return
+    // 端侧多角色开发：停的是本机编排器，不走后端 cancel。
+    if (gameforgeRun?.runId) {
+      setIsCancelling(true)
+      try {
+        await fetch(`${getLocalAgentBaseUrl()}/api/gameforge/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' })
+        setChatProgress('已发送停止请求，等待本轮收尾…')
+      } catch (e) {
+        message.error(`停止失败: ${e.message}`)
+      } finally {
+        setIsCancelling(false)
+      }
+      return
+    }
     setIsCancelling(true)
     try {
       const res = await api.post(`/react/session/${encodeURIComponent(sessionId)}/cancel`)
@@ -2964,6 +3134,13 @@ function App() {
     //   · 没有 workspaceDir → 只有本轮明确要落盘 (显式 build 锁) 才弹框要目录, 纯问答照常下发。
     const currentSession = sessions.find(s => s.id === sessionId)
     const isCodeSess = currentSession?.channel === 'code' || (!currentSession?.channel && currentChannel === 'code')
+    // 端侧多角色开发：与 code 同级，直接交给本机编排器，不走后端 /chat。
+    const isGameforgeSess = currentSession?.channel === 'gameforge'
+      || (!currentSession?.channel && currentChannel === 'gameforge')
+    if (isGameforgeSess) {
+      await runGameforgeTurn(text)
+      return
+    }
     // 2026-12-04: code 通道的执行腿在端侧 —— 页面不是本机前端、或本地代理没起时先拦下并说明。
     // 否则后端拿不到目录快照，最后会给出"在 X 中未找到可用于分析的源码"这种假结论。
     if (isCodeSess) {

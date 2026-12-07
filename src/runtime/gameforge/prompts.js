@@ -1,0 +1,291 @@
+/** 提示词装配与输出契约解析。 */
+
+export const PLAN_CONTRACT = `# 输出契约（计划阶段）
+只输出如下 JSON：
+{
+  "goal": "本轮目标，一句话",
+  "tasks": [
+    {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2"}
+  ],
+  "decisions": [{"key": "决策名", "value": "决策内容"}],
+  "notes": "补充说明，可为空"
+}
+要求：
+- tasks 只分配给执行角色，不分配给自己。
+- 每个任务必须有可验证的验收标准；无法验证的任务不要派发。
+- 如果没有新任务，tasks 返回空数组。`;
+
+export const ROLE_CONTRACT = `# 输出契约（执行阶段）
+只输出如下 JSON：
+{
+  "summary": "本轮工作摘要",
+  "artifacts": [{"name": "文件名.md", "content": "完整正文"}],
+  "messages": [
+    {"to": "角色ID 或 team", "type": "question|answer|proposal|review|status", "subject": "主题", "body": "正文", "thread": "可选", "requiresReply": false}
+  ],
+  "task_status": "done|partial|blocked|failed",
+  "task_note": "状态说明",
+  "read_requests": ["需要读取的项目内相对路径"],
+  "suggestions": ["下一轮建议"]
+}
+要求：
+- artifacts 必须是可直接落盘的文本（Markdown / JSON / diff 文本）。
+- 只有确实完成验收标准时 task_status 才能是 done。
+- 需要读取代码时，把路径放进 read_requests，系统会读取后再给你一次作答机会。`;
+
+export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
+只输出如下 JSON：
+{
+  "summary": "评审摘要",
+  "verdicts": [
+    {"task_id": "任务ID", "status": "pass|partial|fail", "reason": "判定理由", "defects": ["缺陷1", "缺陷2"]}
+  ]
+}
+要求：
+- 只能依据交付物与验收标准判定，不得凭印象给 pass。
+- 缺少证据时判 partial，并在 defects 中写明缺少什么证据。`;
+
+export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
+只输出如下 JSON：
+{
+  "summary": "本轮结论",
+  "continue": true,
+  "next_focus": "下一轮聚焦点；不续轮时为空",
+  "carry_over": [
+    {"title": "任务标题", "owner": "角色ID", "detail": "补充说明", "acceptance": "验收标准", "priority": "P0|P1|P2"}
+  ],
+  "decisions": [{"key": "决策名", "value": "决策内容"}]
+}
+要求：
+- 只有所有任务通过门禁时才能 continue=false。
+- carry_over 只放未闭合任务，不要重复已通过的任务。`;
+
+export function systemPrompt(role, charter, roleIds) {
+  const roster = roleIds.map((rid) => `- ${rid}`).join('\n');
+  return `你是游戏开发小队中的「${role.name}」（${role.title}），角色 ID 为 ${role.id}。
+
+${String(charter || '').trim()}
+
+# 团队角色
+${roster}
+
+# 硬性协作规则
+1. 只依据给定事实与证据推进；不要编造不存在的文件、接口、数值或测试结果。
+2. 你不能直接修改项目源码，只能产出设计、规范、评审、补丁建议与结论。
+3. 需要其他角色输入时，在 messages 中发 question，并设置 requiresReply=true。
+4. 回答别人的问题时使用 answer，thread 填原问题的 thread（没有则填原问题 id）。
+5. 输出必须是单个 JSON 对象；不要输出 JSON 之外的寒暄或解释。
+6. 不确定的内容必须显式标注「待验证」，不能伪装成已验证结论。`;
+}
+
+export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history, objective }) {
+  const openText = (openTasks || [])
+    .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
+    .join('\n') || '（无遗留任务）';
+  const objectiveText = objective && objective.trim()
+    ? `\n# 用户本轮要求\n${objective.trim()}\n`
+    : '';
+  return `# 当前轮次
+第 ${round} 轮 / 最多 ${maxRounds} 轮
+
+# 项目概况
+${projectBrief}
+${objectiveText}
+# 团队决策与约束
+${blackboard}
+
+# 上一轮结论
+${history || '（这是第一轮）'}
+
+# 未闭合任务
+${openText}
+
+# 可派发角色
+${(executionRoles || []).join(', ')}
+
+请规划本轮工作。若已有未闭合任务，优先围绕它们安排修复与复核，不要无意义扩张范围。
+${PLAN_CONTRACT}`;
+}
+
+export function roleUserPrompt({ contextText, role, task }) {
+  const taskHint = task ? '完成本轮任务' : '只处理收件箱问题';
+  const duties = (role.deliverables || []).map((d) => `- ${d}`).join('\n') || '- 按角色定位交付';
+  return `${contextText}
+
+# 你的职责范围
+${duties}
+
+请${taskHint}，并按契约输出 JSON。
+${ROLE_CONTRACT}`;
+}
+
+export function reviewUserPrompt({ round, tasks, artifacts, blackboard }) {
+  const taskLines = (tasks || []).map((task) => (
+    `### ${task.id} [${task.owner}] ${task.title}\n`
+    + `- 状态: ${task.status}\n- 验收标准: ${task.acceptance}\n`
+    + `- 交付物: ${(task.artifacts || []).join(', ') || '（无）'}\n`
+    + `- 备注: ${(task.notes || []).join('；') || '（无）'}`
+  ));
+  const artifactBlocks = Object.entries(artifacts || {}).map(([p, content]) => `--- ${p} ---\n${content}`);
+  return `# 评审轮次
+第 ${round} 轮
+
+# 团队决策与约束
+${blackboard}
+
+# 待评审任务
+${taskLines.join('\n')}
+
+# 交付物内容
+${artifactBlocks.length ? artifactBlocks.join('\n') : '（本轮没有交付物）'}
+
+请逐项对照验收标准评审，只依据证据判定。
+${REVIEW_CONTRACT}`;
+}
+
+export function decideUserPrompt({ round, tasks, reviewSummary, artifactCount, blackboard }) {
+  const taskLines = (tasks || [])
+    .map((t) => `- ${t.id} [${t.owner}] ${t.title}: ${t.status}；备注 ${(t.notes || []).join('；') || '无'}`)
+    .join('\n') || '（本轮无任务）';
+  return `# 决策轮次
+第 ${round} 轮
+
+# 本轮任务与状态
+${taskLines}
+
+# 评审结论
+${reviewSummary || '（无评审结论）'}
+
+# 本轮产出数量
+${artifactCount}
+
+# 团队决策与约束
+${blackboard}
+
+请判断是否继续下一轮。仍有未通过门禁的任务时必须 continue=true，并用 carry_over 明确续轮任务。
+${DECIDE_CONTRACT}`;
+}
+
+/** 从模型输出中尽量提取第一个合法 JSON 对象。 */
+export function parseJsonLoose(text) {
+  if (!text || typeof text !== 'string') return null;
+  const candidates = [];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match = fenced.exec(text);
+  while (match) {
+    candidates.push(match[1]);
+    match = fenced.exec(text);
+  }
+  candidates.push(text);
+  for (const candidate of candidates) {
+    const obj = firstJsonObject(candidate);
+    if (obj) return obj;
+  }
+  return null;
+}
+
+function firstJsonObject(text) {
+  let index = text.indexOf('{');
+  while (index !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let pos = index; pos < text.length; pos += 1) {
+      const ch = text[pos];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            const obj = JSON.parse(text.slice(index, pos + 1));
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+          } catch { /* 继续找下一个起点 */ }
+          break;
+        }
+      }
+    }
+    index = text.indexOf('{', index + 1);
+  }
+  return null;
+}
+
+export function normalizeRoleOutput(obj) {
+  const artifacts = [];
+  for (const item of obj.artifacts || []) {
+    if (item && typeof item === 'object' && item.content) {
+      artifacts.push({ name: String(item.name || 'artifact.md'), content: String(item.content) });
+    } else if (typeof item === 'string' && item.trim()) {
+      artifacts.push({ name: 'artifact.md', content: item });
+    }
+  }
+  const messages = [];
+  for (const item of obj.messages || []) {
+    if (!item || typeof item !== 'object') continue;
+    let to = item.to;
+    if (typeof to === 'string') to = [to];
+    if (!Array.isArray(to)) to = [];
+    messages.push({
+      to: to.filter(Boolean).map(String),
+      type: String(item.type || 'status'),
+      subject: String(item.subject || ''),
+      body: String(item.body || ''),
+      thread: String(item.thread || ''),
+      requiresReply: Boolean(item.requiresReply),
+    });
+  }
+  let status = String(obj.task_status || 'partial').toLowerCase();
+  if (!['done', 'partial', 'blocked', 'failed'].includes(status)) status = 'partial';
+  return {
+    summary: String(obj.summary || '').trim(),
+    artifacts,
+    messages,
+    task_status: status,
+    task_note: String(obj.task_note || '').trim(),
+    read_requests: Array.isArray(obj.read_requests) ? obj.read_requests.map(String) : [],
+    suggestions: Array.isArray(obj.suggestions) ? obj.suggestions.map(String) : [],
+  };
+}
+
+export function normalizeReviewOutput(obj) {
+  const valid = new Set(['pass', 'partial', 'fail']);
+  const verdicts = [];
+  for (const item of obj.verdicts || []) {
+    if (!item || typeof item !== 'object') continue;
+    const status = String(item.status || 'partial').toLowerCase();
+    verdicts.push({
+      task_id: String(item.task_id || ''),
+      status: valid.has(status) ? status : 'partial',
+      reason: String(item.reason || ''),
+      defects: Array.isArray(item.defects) ? item.defects.map(String) : [],
+    });
+  }
+  return { summary: String(obj.summary || ''), verdicts };
+}
+
+export function normalizeDecisionOutput(obj) {
+  const carry = [];
+  for (const item of obj.carry_over || []) {
+    if (!item || typeof item !== 'object' || !item.title) continue;
+    carry.push({
+      title: String(item.title),
+      owner: String(item.owner || ''),
+      detail: String(item.detail || ''),
+      acceptance: String(item.acceptance || ''),
+      priority: String(item.priority || 'P1'),
+    });
+  }
+  return {
+    summary: String(obj.summary || ''),
+    continue: Boolean(obj.continue),
+    next_focus: String(obj.next_focus || ''),
+    carry_over: carry,
+    decisions: Array.isArray(obj.decisions) ? obj.decisions : [],
+  };
+}
