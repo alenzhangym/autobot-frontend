@@ -4,7 +4,8 @@ import remarkGfm from 'remark-gfm';
 import { Light as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { Avatar, Button, Tooltip, Space, Tag, Collapse, Table, Typography } from 'antd';
-import { RobotOutlined, UserOutlined, CopyOutlined, CheckOutlined, CloseOutlined, ReloadOutlined, ExpandAltOutlined, LoadingOutlined, ClockCircleOutlined, ApartmentOutlined, LinkOutlined, BranchesOutlined, NodeIndexOutlined, ShareAltOutlined, DeleteOutlined, AppstoreOutlined, ExclamationCircleOutlined, BulbOutlined } from '@ant-design/icons';
+import { RobotOutlined, UserOutlined, CopyOutlined, CheckOutlined, CloseOutlined, ReloadOutlined, ExpandAltOutlined, LoadingOutlined, ClockCircleOutlined, ApartmentOutlined, LinkOutlined, BranchesOutlined, NodeIndexOutlined, ShareAltOutlined, DeleteOutlined, AppstoreOutlined, ExclamationCircleOutlined, BulbOutlined, InfoCircleOutlined } from '@ant-design/icons';
+import { gameforgeRoleStyle, stripGameforgePrefix } from './gameforgeRoleStyle';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { extractDataStoreIds, isValidDataStoreResponse, fetchMissingDataFromServer, injectDataStoreData, decodeHtmlEntities, cleanScriptSrc, wrapUiHtml, isHtmlContent, MarkdownContent, extractTrailingStateJson, stripAgentMarkers, extractAnalysisState, tryParseAnalysisResult, decodeStateStringList } from '../utils/helpers.jsx';
 import { formatAnalysisPhase, CodeAnalysisProgress } from '../hooks/useAnalysisProgress.jsx';
@@ -295,6 +296,13 @@ function MessageBubble({ msg, onCopy, onRegenerate, onExpand, onDelete, sessionI
   const isPlan = msg.role === 'plan';
   const isReActFlow = msg.role === 'react_flow';
 
+  // 多角色开发：按角色区分答复。消息头展示具体角色名与配色，正文去掉「【角色】」前缀。
+  const speaker = !isUser
+    ? (msg.speaker || (typeof msg.content === 'string' ? (msg.content.match(/^【([^】]{1,24})】/) || [])[1] : '') || '')
+    : '';
+  const speakerStyle = gameforgeRoleStyle(speaker);
+  const isNotice = speaker === '系统' || speaker === 'GameForge';
+
   // ── Graceful degradation: keep last valid parse results ──
   // When a new message's JSON is truncated/malformed, parsing returns null.
   // Without a cache, child components (CodeAnalysisProgress, EvidenceTags)
@@ -496,10 +504,16 @@ function MessageBubble({ msg, onCopy, onRegenerate, onExpand, onDelete, sessionI
 
   return (
     <div style={{ display: 'flex', gap: 10, marginBottom: 20, flexDirection: isUser ? 'row-reverse' : 'row' }}>
-      <Avatar icon={isUser ? <UserOutlined /> : <RobotOutlined />} size={32} style={{ background: isUser ? '#555' : '#1677ff', flexShrink: 0 }} />
+      <Avatar
+        icon={isUser ? <UserOutlined /> : (isNotice ? <InfoCircleOutlined /> : <RobotOutlined />)}
+        size={32}
+        style={{ background: isUser ? '#555' : (speaker ? speakerStyle.avatar : '#1677ff'), flexShrink: 0 }}
+      />
       <div style={{ maxWidth: 'calc(100% - 50px)', flex: 1, minWidth: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-          <span style={{ color: '#888', fontSize: 12 }}>{isUser ? 'You' : 'AutoBot'}</span>
+          <span style={{ color: isUser ? '#888' : (speaker ? speakerStyle.color : '#888'), fontSize: 12 }}>
+            {isUser ? 'You' : (speaker || 'AutoBot')}
+          </span>
           {/* [F72 §42] 本轮终态（已完成/失败/已取消）挂在<b>这条答复自己</b>那一行，
               不再像今天这样在列表底下另起一个只有头像的空消息框。 */}
           {!isUser && endTag && (
@@ -544,7 +558,10 @@ function MessageBubble({ msg, onCopy, onRegenerate, onExpand, onDelete, sessionI
           {msg.tableData && !isUser ? (
             <StructuredDataTable data={msg.tableData} />
           ) : (
-            !!strippedContent && renderContent(strippedContent, analysisResult)
+            !!strippedContent && renderContent(
+              speaker ? stripGameforgePrefix(strippedContent) : strippedContent,
+              analysisResult,
+            )
           )}
           {msg.content && typeof msg.content === 'object' && !msg.content.plan && (
             msg.content.type === 'provenance_context'

@@ -64,6 +64,8 @@ import FlowProcessCard from './components/FlowProcessCard'
 import TurnResultCard from './components/TurnResultCard'
 import EventLogPanel from './components/EventLogPanel'
 import GameforgeRolesPanel from './components/GameforgeRolesPanel'
+import GameforgeLiveLog from './components/GameforgeLiveLog'
+import GameforgeCallTrace from './components/GameforgeCallTrace'
 import InteractivePanel from './components/InteractivePanel'
 import OrderFormModal from './components/OrderFormModal'
 import ErpQuickActions from './components/ErpQuickActions'
@@ -1058,6 +1060,10 @@ function App() {
   // 多角色开发的阶段提示：{ label, detail }。用于把底部的 "Thinking..." 换成
   // 「现场侦察 / 规划中 / 等待计划确认 / 执行·角色」等真实阶段，避免用户误以为卡住。
   const [gameforgeStatus, setGameforgeStatus] = useState(null)
+  // hermes 实时输出（按行，含角色归属），用于聊天区的可收起面板；上限 400 行。
+  const [gameforgeLogs, setGameforgeLogs] = useState([])
+  // 每次角色调用的「收到提示词 / 角色输出」明细，便于逐角色核对执行情况。
+  const [gameforgeCalls, setGameforgeCalls] = useState([])
   const gameforgeEsRef = useRef(null)
   // P0-3: 计划确认卡片（任务 + 依赖，可勾选/编辑后执行）。
   const [gameforgePlan, setGameforgePlan] = useState(null)
@@ -2932,8 +2938,29 @@ function App() {
     setMessages(prev => [...prev, {
       id: nextMsgId(),
       role: 'assistant',
+      speaker: roleName,
       content: `【${roleName}】${text}`,
     }])
+  }
+
+  // 实时输出面板的有界行缓冲（最近 400 行）。
+  const pushGameforgeLog = (line) => {
+    setGameforgeLogs(prev => {
+      const next = [...prev, line]
+      return next.length > 400 ? next.slice(next.length - 400) : next
+    })
+  }
+
+  // 角色调用明细：按 callKey 合并「提示词」与「输出」两次事件，最多保留 20 次调用。
+  const upsertGameforgeCall = (key, patch) => {
+    if (!key) return
+    setGameforgeCalls(prev => {
+      const index = prev.findIndex(c => c.key === key)
+      if (index === -1) return [...prev, { key, ...patch }].slice(-20)
+      const next = prev.slice()
+      next[index] = { ...next[index], ...patch }
+      return next
+    })
   }
 
   const subscribeGameforgeEvents = (targetId = sessionId, { replay = true } = {}) => {
@@ -2949,10 +2976,57 @@ function App() {
       if (event.type === 'run.started') {
         setGameforgeRoles(Array.isArray(event.roles) ? event.roles : [])
         setGameforgeRoleActivity({})
+        setGameforgeLogs([])
+        setGameforgeCalls([])
         setGameforgeStatus({ label: '现场侦察中', detail: '扫描 TODO/空实现/最近提交，生成候选优化清单' })
       } else if (event.type === 'phase') {
         // 阶段广播：计划 / 执行·角色 / 评审 / 决策。底部状态条按真实阶段展示。
         setGameforgeStatus({ label: `第${event.round}轮 · ${event.label || event.phase}` })
+      } else if (event.type === 'hermes.call.prompt') {
+        // 角色实际收到的提示词：页面内可按角色展开核对。
+        upsertGameforgeCall(event.key, {
+          round: event.round,
+          phase: event.phase,
+          role: event.role,
+          roleName: event.roleName,
+          system: event.system,
+          user: event.user,
+          promptChars: event.promptChars,
+        })
+      } else if (event.type === 'hermes.call.started') {
+        pushGameforgeLog({
+          role: event.roleName || event.role || 'hermes',
+          stream: 'meta',
+          text: `→ 调用 hermes · 提示词 ${event.promptChars || 0} 字符 · 超时 ${event.timeoutSec || '-'}s`,
+        })
+      } else if (event.type === 'hermes.call.finished') {
+        upsertGameforgeCall(event.key, {
+          outputChars: event.chars || 0,
+          durationMs: event.durationMs || 0,
+          error: event.error || '',
+          output: event.output || '',
+          outputTruncated: Boolean(event.outputTruncated),
+        })
+        pushGameforgeLog({
+          role: event.roleName || event.role || 'hermes',
+          stream: 'meta',
+          text: event.error
+            ? `← 调用失败：${event.error}`
+            : `← 返回 ${event.chars || 0} 字符 · ${((event.durationMs || 0) / 1000).toFixed(1)}s`,
+        })
+      } else if (event.type === 'hermes.alive') {
+        // 不按时间超时：进程还活着就继续等，只把心跳如实显示出来。
+        setGameforgeStatus(prev => ({
+          label: prev?.label || '多角色协作运行中',
+          detail: `${event.roleName || 'hermes'} 进程存活 · 已运行 ${event.seconds}s`,
+        }))
+      } else if (event.type === 'hermes.stream') {
+        // 本机 hermes 的逐行输出：按角色归集，供可收起的实时输出面板展示。
+        pushGameforgeLog({
+          role: event.roleName || event.role || 'hermes',
+          stream: event.stream || 'stdout',
+          text: event.message || '',
+        })
       } else if (event.type === 'recon') {
         const lines = [`现场侦察：${event.summary || ''}`]
         if ((event.candidates || []).length) {
@@ -2976,8 +3050,13 @@ function App() {
       } else if (event.type === 'plan.approved') {
         setGameforgePlan(null)
         setGameforgePlanTasks([])
-        appendGameforgeMessage('系统', `计划已确认（第${event.round}轮）：${event.goal || ''}`)
-        setGameforgeStatus({ label: `第${event.round}轮 · 计划已确认，准备执行`, detail: event.goal || '' })
+        // 制作人直接把计划下发给全部角色，这里把分工按角色列清楚，不再要求用户确认轮次。
+        const names = event.roleNames || {}
+        const list = (event.tasks || [])
+          .map(t => `- ${names[t.owner] || t.owner}：${t.title}${(t.depTitles || []).length ? `（前置：${t.depTitles.join('、')}）` : ''}`)
+          .join('\n')
+        appendGameforgeMessage('制作人', `计划已下发（第${event.round}轮）\n目标：${event.goal || ''}\n${list}`)
+        setGameforgeStatus({ label: `第${event.round}轮 · 已下发 ${ (event.tasks || []).length } 个任务`, detail: event.goal || '' })
       } else if (event.type === 'agent') {
         if (event.role && event.role !== 'system') {
           setGameforgeRoleActivity(prev => ({
@@ -4862,11 +4941,17 @@ const handleDeleteSession = (id) => {
                         //   终态那一格改挂到最后一条答复上（见 itemContent 里的 endTag）：它原来在列表底下
                         //   另起一个只有头像、没有正文的空消息框，用户读到的是"又冒了一条消息说已完成"。
                         const running = isLoading && messages.length > 0;
-                        if (!running) return null;
+                        // 实时输出面板在运行结束后仍保留（默认收起），方便回看本机 hermes 的交互过程。
+                        const hasLogs = gameforgeLogs.length > 0;
+                        const hasCalls = gameforgeCalls.length > 0;
+                        if (!running && !hasLogs && !hasCalls) return null;
                         const st = reactSessionState || '';
                         const [color, label] = TURN_END_TAG[st] || ['processing', `会话状态: ${st}`];
                         return (
                           <div style={{ maxWidth: 1000, margin: '0 auto', padding: isMobile ? '0 12px' : '0 24px' }}>
+                            {hasCalls && <GameforgeCallTrace calls={gameforgeCalls} />}
+                            {hasLogs && <GameforgeLiveLog lines={gameforgeLogs} active={Boolean(gameforgeRun)} />}
+                            {running && (
                             <div style={{ display: 'flex', gap: 10, marginBottom: 20 }}>
                               <Avatar icon={<RobotOutlined />} size={32} style={{ background: '#1677ff', flexShrink: 0 }} />
                               <div>
@@ -4921,6 +5006,7 @@ const handleDeleteSession = (id) => {
                                 )}
                               </div>
                             </div>
+                            )}
                           </div>
                         );
                       },

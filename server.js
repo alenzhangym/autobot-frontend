@@ -2596,11 +2596,12 @@ function gameForgeHermesConfig(body) {
   const mode = override.mode || process.env.AUTOBOT_GAMEFORGE_MODE || 'cli';
   return {
     mode,
-    // 一次性模式：每个角色起一次 hermes，只取最终回答；模型由 hermes 自身配置决定。
-    command: override.command || process.env.AUTOBOT_HERMES_COMMAND || 'hermes --in {project} -z',
+    // 每个角色一次 hermes 调用；{session} 让同一角色沿用命名会话，进程退出但上下文保留。
+    command: override.command || process.env.AUTOBOT_HERMES_COMMAND || 'hermes --in {project} {session} -z',
     apiUrl: override.apiUrl || process.env.AUTOBOT_HERMES_API_URL || '',
     apiKey: override.apiKey || process.env.AUTOBOT_HERMES_API_KEY || '',
-    timeoutSec: Number(override.timeoutSec || process.env.AUTOBOT_HERMES_TIMEOUT_SEC || 600),
+    // 0 = 不按时间超时，只看 hermes 进程是否存活；需要墙钟兜底时显式设置。
+    timeoutSec: Number(override.timeoutSec ?? process.env.AUTOBOT_HERMES_TIMEOUT_SEC ?? 0),
     // 每个角色一个命名会话（--continue），按项目目录隔离；首次调用自动创建并命名。
     sessionMode: override.sessionMode || process.env.AUTOBOT_HERMES_SESSION_MODE || 'role',
   };
@@ -2623,8 +2624,10 @@ app.post('/api/gameforge/sessions', (req, res) => {
       title: typeof body.title === 'string' ? body.title : '',
       hermes: gameForgeHermesConfig(body),
       backend: { host: body.backendHost, token: body.token },
-      // P0-3：默认需要用户确认计划；AUTOBOT_GAMEFORGE_AUTO_APPROVE=1 或显式 autoApprove 可跳过。
-      requirePlanApproval: body.requirePlanApproval !== false,
+      // P0-3：默认由制作人直接下发计划，不阻塞等待确认；调用方显式传 true 才逐轮确认。
+      requirePlanApproval: body.requirePlanApproval === true
+        && body.autoApprove !== true
+        && process.env.AUTOBOT_GAMEFORGE_AUTO_APPROVE !== '1',
       autoApprove: Boolean(body.autoApprove) || process.env.AUTOBOT_GAMEFORGE_AUTO_APPROVE === '1',
       // 规划默认由本机 hermes 制作人角色完成，不依赖服务端；需要时再切 server/auto。
       plannerMode: body.plannerMode || process.env.AUTOBOT_GAMEFORGE_PLANNER || 'local',

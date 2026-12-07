@@ -18,7 +18,7 @@ export class GameForgeManager {
 
   start({
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
-    requirePlanApproval = true, autoApprove = false, plannerMode = 'local', title = '',
+    requirePlanApproval = false, autoApprove = false, plannerMode = 'local', title = '',
     maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
   }) {
     if (!sessionId) throw new Error('sessionId is required');
@@ -38,7 +38,7 @@ export class GameForgeManager {
       maxRounds,
       hermes,
       objective,
-      requirePlanApproval: autoApprove ? false : requirePlanApproval !== false,
+      requirePlanApproval: autoApprove ? false : Boolean(requirePlanApproval),
       plannerMode: ['local', 'server', 'auto'].includes(plannerMode) ? plannerMode : 'local',
       maxTasksPerRound,
       maxRoleCallsPerRound,

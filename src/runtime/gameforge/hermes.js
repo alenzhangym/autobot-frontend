@@ -30,8 +30,11 @@ export const DEFAULT_HERMES_CONFIG = {
   // 可选：本机 hermes 以服务形态运行时填地址（不填 model，仍由 hermes 决定）
   apiUrl: '',
   apiKey: '',
-  timeoutSec: 600,
+  // 0 表示不按时间超时：只看本机 hermes 进程是否还活着（进程退出才判失败）。
+  timeoutSec: 0,
   retries: 1,
+  // 进程存活探测间隔（秒），用于心跳与异常退出兜底。
+  heartbeatSec: 15,
 };
 
 
@@ -41,6 +44,10 @@ export class HermesService {
     this.store = store;
     this.projectDir = projectDir;
     this.logger = logger;
+    // 逐行输出回调：(stream, line) => void。由编排器注入，用于端侧实时输出面板。
+    this.onStream = null;
+    // 进程心跳回调：(secondsAlive) => void。用于把「还在跑」如实展示到端侧。
+    this.onHeartbeat = null;
     this.callNo = 0;
     this.mock = new MockHermes();
     // 命令模板没写 {session} 时禁用会话复用（保持旧行为，不报错）。
@@ -150,7 +157,9 @@ export class HermesService {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(this.config.timeoutSec * 1000),
+      signal: this.config.timeoutSec > 0
+        ? AbortSignal.timeout(this.config.timeoutSec * 1000)
+        : undefined,
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
@@ -272,7 +281,10 @@ export class HermesService {
     const { bin, args } = this.buildCliArgs(prompt, promptFile, meta, sessionName);
     const result = await runProcess(bin, args, {
       cwd: this.projectDir,
-      timeoutMs: this.config.timeoutSec * 1000,
+      timeoutMs: this.config.timeoutSec > 0 ? this.config.timeoutSec * 1000 : 0,
+      heartbeatMs: (this.config.heartbeatSec || 15) * 1000,
+      onStream: this.onStream,
+      onHeartbeat: this.onHeartbeat,
     });
     const stdout = (result.stdout || '').trim();
     const stderr = (result.stderr || '').trim();
@@ -330,36 +342,82 @@ function unwrapResponse(text) {  const stripped = text.trim();
   return text;
 }
 
-/** 直接执行可执行文件（不经 shell），参数逐个传递。 */
-function runProcess(bin, args, { cwd, timeoutMs }) {
+/**
+ * 直接执行可执行文件（不经 shell），参数逐个传递。
+ *
+ * 超时策略：timeoutMs > 0 才按墙钟超时强杀；否则不设时间上限，只盯着进程是否还活着
+ * （进程退出 → 用退出码/最后输出判失败），并按 heartbeatMs 上报心跳。
+ */
+function runProcess(bin, args, { cwd, timeoutMs = 0, heartbeatMs = 15000, onStream, onHeartbeat }) {
   return new Promise((resolve) => {
     const child = spawn(bin, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let finished = false;
-    const timer = setTimeout(() => {
+    const startedAt = Date.now();
+    const emitter = createLineEmitter(onStream);
+    const finish = (code, extra = '') => {
       if (finished) return;
       finished = true;
+      if (timer) clearTimeout(timer);
+      if (watchdog) clearInterval(watchdog);
+      emitter.end();
+      resolve({ code, stdout, stderr: extra ? `${stderr}${extra}` : stderr });
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
       try { child.kill(); } catch { /* ignore */ }
-      resolve({ code: -1, stdout, stderr: `${stderr}\n[timeout ${timeoutMs}ms]` });
-    }, timeoutMs);
+      finish(-1, `\n[timeout ${timeoutMs}ms]`);
+    }, timeoutMs) : null;
+    // 无超时模式：定期确认 PID 仍存在，并上报心跳；进程消失立即收尾，避免永远挂着。
+    const watchdog = heartbeatMs > 0 ? setInterval(() => {
+      if (finished) return;
+      if (child.exitCode !== null) return;
+      try {
+        process.kill(child.pid, 0);
+      } catch {
+        finish(-1, '\n[进程已不存在]');
+        return;
+      }
+      try { onHeartbeat?.(Math.round((Date.now() - startedAt) / 1000)); } catch { /* ignore */ }
+    }, heartbeatMs) : null;
+
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk) => { stdout += chunk; });
-    child.stderr?.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', (err) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      resolve({ code: -1, stdout, stderr: `${stderr}${err.message}` });
-    });
-    child.on('close', (code) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      resolve({ code: code ?? -1, stdout, stderr });
-    });
+    child.stdout?.on('data', (chunk) => { stdout += chunk; emitter.push('stdout', chunk); });
+    child.stderr?.on('data', (chunk) => { stderr += chunk; emitter.push('stderr', chunk); });
+    child.on('error', (err) => finish(-1, err.message));
+    child.on('close', (code) => finish(code ?? -1));
   });
+}
+
+/** 把 stdout/stderr 的原始 chunk 按行切分后回调，避免把半行发给前端。 */
+function createLineEmitter(onStream) {
+  const buffers = { stdout: '', stderr: '' };
+  const emit = (stream, text) => {
+    if (!onStream) return;
+    const line = text.replace(/\r$/, '');
+    if (line.trim()) onStream(stream, line.slice(0, 500));
+  };
+  const flush = (stream, final) => {
+    const parts = buffers[stream].split(/\r?\n/);
+    buffers[stream] = final ? '' : parts.pop();
+    for (const part of parts) emit(stream, part);
+    // 无换行的超长输出（比如进度条）不让缓冲无限增长。
+    if (!final && buffers[stream].length > 8000) {
+      emit(stream, buffers[stream]);
+      buffers[stream] = '';
+    }
+  };
+  return {
+    push(stream, chunk) {
+      buffers[stream] += chunk;
+      flush(stream, false);
+    },
+    end() {
+      flush('stdout', true);
+      flush('stderr', true);
+    },
+  };
 }
 
 /** 把命令模板切成 token（支持引号包裹，便于配置带空格的路径）。 */

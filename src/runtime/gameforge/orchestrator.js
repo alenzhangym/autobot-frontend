@@ -37,7 +37,8 @@ export class Orchestrator extends EventEmitter {
       maxRoleCallsPerRound: 10,
       maxCallsPerRolePerRound: 3,
       // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
-      requirePlanApproval: true,
+      // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
+      requirePlanApproval: false,
       planApprovalTimeoutSec: 1800,
       // 规划来源：local=本机 hermes 的制作人角色直接规划（默认）；
       // auto/server=优先服务端 LLM，失败回退本机 planning。
@@ -72,6 +73,30 @@ export class Orchestrator extends EventEmitter {
       this.workspace.root,
       (line) => this.log(line),
     );
+    // 本机 hermes 的 stdout/stderr 逐行广播，带上当前角色，供端侧「实时输出」面板展示。
+    this.currentLogRole = null;
+    this.hermes.onStream = (stream, line) => {
+      const who = this.currentLogRole;
+      this.emitEvent({
+        type: 'hermes.stream',
+        round: this.round,
+        role: who?.id || '',
+        roleName: who?.name || '',
+        stream,
+        message: line,
+      });
+    };
+    // 进程心跳：不设时间超时，只如实告知「该角色的 hermes 进程还活着」。
+    this.hermes.onHeartbeat = (seconds) => {
+      const who = this.currentLogRole;
+      this.emitEvent({
+        type: 'hermes.alive',
+        round: this.round,
+        role: who?.id || '',
+        roleName: who?.name || '',
+        seconds,
+      });
+    };
     this.tasks = new Map();
     this.profile = {};
     this.recon = null;
@@ -234,6 +259,9 @@ export class Orchestrator extends EventEmitter {
           round,
           goal: plan.goal,
           tasks: describeTasks(plan.tasks),
+          roleNames: Object.fromEntries(
+            this.pack.roleIds.map((id) => [id, this.pack.roles[id].name]),
+          ),
         });
 
         this.roundCtx.phase = 'execute';
@@ -446,6 +474,29 @@ export class Orchestrator extends EventEmitter {
       } else if (!grounded.length && ungrounded.length) {
         this.roundCtx.caveats.push('本轮计划任务均未引用侦察候选，已放行但标记为未落地');
       }
+    }
+
+    // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
+    const covered = new Set(selected.map((t) => t.owner));
+    const filled = [];
+    for (const roleId of this.pack.executionOrder) {
+      if (covered.has(roleId)) continue;
+      const role = this.pack.roles[roleId];
+      const deliverable = (role.deliverables && role.deliverables[0]) || '本轮交付';
+      selected.push({
+        title: `${role.name}：${deliverable}`,
+        owner: roleId,
+        detail: `围绕本轮目标「${goal}」产出${deliverable}。`,
+        acceptance: `交付物覆盖「${deliverable}」，并附文件+行号或命令输出作为证据。`,
+        priority: 'P2',
+        depsRaw: [],
+        reconRefs: [],
+      });
+      covered.add(roleId);
+      filled.push(role.name);
+    }
+    if (filled.length) {
+      this.roundCtx.caveats.push(`计划未覆盖全部角色，已为 ${filled.join('、')} 补齐任务`);
     }
 
     const tasks = selected.map((item, index) => ({
@@ -1338,9 +1389,58 @@ export class Orchestrator extends EventEmitter {
 
   async callLlm(round, phase, tag, system, user, meta, role) {
     this.roundCtx.llmCalls = (this.roundCtx.llmCalls || 0) + 1;
-    const result = await this.hermes.complete({
-      round, phase, tag, system, user,
-      meta: { ...meta, temperature: role?.temperature ?? 0.4 },
+    this.currentLogRole = role ? { id: role.id, name: role.name } : null;
+    const callKey = `${round}-${phase}-${tag}-${role?.id || 'role'}`;
+    // 把该角色实际收到的提示词（system + user）广播出去，页面上可逐角色核对。
+    this.emitEvent({
+      type: 'hermes.call.prompt',
+      key: callKey,
+      round,
+      phase,
+      tag,
+      role: role?.id || '',
+      roleName: role?.name || '',
+      system: String(system || ''),
+      user: String(user || ''),
+      promptChars: String(system || '').length + String(user || '').length,
+      startedAt: Date.now(),
+    });
+    // 即使 hermes CLI 不输出过程文本，也让「实时输出」面板能看到每次调用的起止。
+    this.emitEvent({
+      type: 'hermes.call.started',
+      key: callKey,
+      round,
+      phase,
+      tag,
+      role: role?.id || '',
+      roleName: role?.name || '',
+      promptChars: String(system || '').length + String(user || '').length,
+      timeoutSec: this.hermes.config?.timeoutSec || 0,
+    });
+    let result;
+    try {
+      result = await this.hermes.complete({
+        round, phase, tag, system, user,
+        meta: { ...meta, temperature: role?.temperature ?? 0.4 },
+      });
+    } finally {
+      this.currentLogRole = null;
+    }
+    const output = String(result?.text || '');
+    this.emitEvent({
+      type: 'hermes.call.finished',
+      key: callKey,
+      round,
+      phase,
+      tag,
+      role: role?.id || '',
+      roleName: role?.name || '',
+      chars: output.length,
+      durationMs: result?.durationMs || 0,
+      error: result?.error || '',
+      // 输出可能包含完整 artifacts，截断后再推给界面，避免单条事件过大。
+      output: truncate(output, 16000),
+      outputTruncated: output.length > 16000,
     });
     this.llmCalls += 1;
     if (!result.error) return { ok: true, text: result.text, error: '' };
