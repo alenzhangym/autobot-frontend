@@ -152,7 +152,8 @@ export class ContextBuilder {
     if (!inbox || inbox.length === 0) return '（收件箱为空）';
     return inbox.map((msg) => {
       const reply = msg.requiresReply ? ' [需回复]' : '';
-      return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[${msg.type}] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject}${reply}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
+      const about = msg.about && msg.about.taskId ? ` {任务 ${msg.about.taskId}}` : '';
+      return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[${msg.type}] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject}${reply}${about}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
     }).join('\n');
   }
 

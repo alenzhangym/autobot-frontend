@@ -18,6 +18,7 @@ import { Workspace, WorkspaceError, truncate } from './workspace.js';
 import { renderFinalReport, renderRoundReport } from './report.js';
 import * as prompts from './prompts.js';
 import { describeTasks, linkDependencies, blockedDeps, readyTasks } from './dag.js';
+import { buildResultEnvelope, validateResult } from './models.js';
 import { runRecon, renderReconBrief } from './recon.js';
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
@@ -724,6 +725,8 @@ export class Orchestrator extends EventEmitter {
         roundClosed: 0,
         notes: [],
         artifacts: [],
+        // 派单人（回执对象）：计划任务默认由制作人发起，care-over/补齐也走这条。
+        requester: item.requester || this.pack.planner,
       };
       this.tasks.set(task.id, task);
       this.bus.send({
@@ -734,6 +737,9 @@ export class Orchestrator extends EventEmitter {
         subject: task.title,
         body: `${task.detail}\n验收标准：${task.acceptance}`
           + `${task.deps.length ? `\n前置任务：${task.deps.join(',')}` : ''}`,
+        payload: { title: task.title, acceptance: task.acceptance, deps: task.deps },
+        about: { taskId: task.id },
+        dedupeKey: `${task.id}:task`,
         priority: task.priority,
       });
       this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
@@ -997,13 +1003,47 @@ export class Orchestrator extends EventEmitter {
       this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
     }
 
+    // P0：把这次交付整理成结构化结果，落盘后自动路由给派单人与下游任务。
+    if (task) {
+      const result = buildResultEnvelope({
+        task,
+        roleId,
+        round,
+        status: task.status === 'in_progress' ? 'partial' : task.status,
+        summary: output.summary || output.task_note || '',
+        changes: output.changes,
+        artifacts: task.artifacts.map((rel) => ({ name: path.basename(rel), path: rel })),
+        evidence,
+        openQuestions: output.openQuestions,
+        risks: output.risks,
+        followUps: output.followUps,
+      });
+      const check = validateResult(result, { exists: (rel) => this.workspace.exists(rel) });
+      if (!check.ok) {
+        this.roundCtx.caveats.push(`${task.id} 结果自检未通过：${check.problems.join('；')}`);
+      }
+      // 每轮一份，重做（rework）时保留上一轮结果，便于追溯。
+      const resultRel = this.store.writeJson(`results/${task.id}-r${round}.json`, { ...result, problems: check.problems });
+      this.emitEvent({
+        type: 'result.submitted', round, taskId: task.id, role: roleId,
+        status: result.status, path: resultRel, problems: check.problems,
+      });
+      this.routeResult(round, roleId, task, result, resultRel);
+    }
+
     const sentMessages = [];
     for (const item of output.messages) {
       const recipients = this.resolveRecipients(item.to, roleId);
       if (recipients.length === 0) continue;
-      const allowed = new Set(['proposal', 'question', 'answer', 'review', 'status', 'decision', 'result']);
+      // 角色只能发协作类消息；task/result/verdict/decision 由系统按结构化结果路由生成。
+      const allowed = new Set(['proposal', 'question', 'answer', 'review', 'status', 'ack']);
       const type = allowed.has(item.type) ? item.type : 'status';
       const requiresReply = item.requiresReply || type === 'question';
+      const payload = type === 'question'
+        ? { question: item.subject || item.body.slice(0, 200) }
+        : type === 'answer'
+          ? { answer: item.body.slice(0, 400) }
+          : null;
       const sent = this.bus.send({
         round,
         sender: roleId,
@@ -1014,6 +1054,9 @@ export class Orchestrator extends EventEmitter {
         thread: item.thread,
         artifacts: task ? task.artifacts.slice(-1) : [],
         requiresReply,
+        payload,
+        about: task ? { taskId: task.id } : null,
+        dedupeKey: task ? `${task.id}:${roleId}:${type}:${item.subject}` : '',
       });
       if (!sent) {
         this.roundCtx.caveats.push(`${roleId} 的一条消息因超限被丢弃`);
@@ -1035,6 +1078,55 @@ export class Orchestrator extends EventEmitter {
     this.log(
       `[${round}] ${roleId}: ${task ? task.status : '仅答疑'}，产出 ${produced}，证据 ${evidence.length}，消息 ${output.messages.length}，${summary.slice(0, 60)}`,
     );
+  }
+
+  /**
+   * 结果路由（P0）：交付回执给派单人；任务完成时把结果交接给依赖它的下游任务。
+   * 交接消息带 dedupeKey，同一条结果不会重复投递。
+   */
+  routeResult(round, roleId, task, result, resultRel) {
+    const requester = task.requester && task.requester !== roleId ? task.requester : this.pack.planner;
+    if (requester && requester !== roleId) {
+      this.bus.send({
+        round,
+        sender: roleId,
+        recipients: [requester],
+        type: 'result',
+        subject: `${task.id} 交付：${task.title}`,
+        body: `${result.summary || '（无摘要）'}\n状态：${result.status}\n结果文件：${resultRel}`,
+        payload: {
+          taskId: task.id, status: result.status, summary: result.summary || '', resultPath: resultRel,
+        },
+        about: { taskId: task.id, resultPath: resultRel },
+        dedupeKey: `${task.id}:result:r${round}`,
+        priority: task.priority === 'P0' ? 'P0' : 'P1',
+        artifacts: task.artifacts.slice(-3),
+      });
+    }
+    if (result.status !== 'done') return;
+    const downstream = [...this.tasks.values()].filter(
+      (t) => isOpen(t) && (t.deps || []).includes(task.id),
+    );
+    for (const next of downstream) {
+      this.bus.send({
+        round,
+        sender: roleId,
+        recipients: [next.owner],
+        type: 'handoff',
+        subject: `上游交付：${task.id} → ${next.id}`,
+        body: `${task.title} 已完成：${(result.summary || '').slice(0, 400)}\n`
+          + `请据此推进：${next.title}\n结果文件：${resultRel}`,
+        payload: {
+          taskId: next.id,
+          ask: `基于 ${task.id} 的交付推进本任务`,
+          upstreamTaskId: task.id,
+          upstreamResult: resultRel,
+        },
+        about: { taskId: next.id, upstreamTaskId: task.id, resultPath: resultRel },
+        dedupeKey: `${next.id}:handoff:${task.id}`,
+        priority: next.priority,
+      });
+    }
   }
 
   /** 校验证据真实性：file 必须存在，artifact 必须是本轮真实产出，command 必须有命令与输出。 */
@@ -1172,17 +1264,31 @@ export class Orchestrator extends EventEmitter {
         owner: task.owner, verdict: { ...verdict, status }, status,
       });
       this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
-      if (status !== 'pass') {
-        const reviewerId = this.pack.reviewers[0] || this.pack.planner;
+      const reviewerId = this.pack.reviewers[0] || this.pack.planner;
+      const recipients = [task.owner, this.pack.planner].filter((r) => r && r !== reviewerId);
+      if (recipients.length) {
+        const verdictType = status === 'pass' ? 'pass' : status === 'partial' ? 'partial' : 'fail';
         this.bus.send({
           round,
           sender: reviewerId,
-          recipients: [task.owner],
-          type: 'review',
-          subject: `评审未通过：${task.title}`,
-          body: `${verdict.reason || ''}\n缺陷：${(verdict.defects || []).join('；')}`,
-          priority: 'P0',
+          recipients,
+          type: 'verdict',
+          subject: `${verdictType === 'pass' ? '评审通过' : '评审未通过'}：${task.title}`,
+          body: `${verdict.reason || ''}`
+            + `${verdictType !== 'pass' && (verdict.defects || []).length ? `\n缺陷：${verdict.defects.join('；')}` : ''}`,
+          payload: {
+            taskId: task.id,
+            verdict: verdictType,
+            reason: verdict.reason || '',
+            defects: verdict.defects || [],
+          },
+          about: { taskId: task.id },
+          dedupeKey: `${task.id}:verdict:r${round}`,
+          priority: verdictType === 'pass' ? 'P2' : 'P0',
         });
+        if (verdictType !== 'pass') {
+          this.roundCtx.caveats.push(`任务 ${task.id} 评审未通过，已通知负责人 ${task.owner} 补齐证据`);
+        }
       }
     }
 
@@ -1282,8 +1388,21 @@ export class Orchestrator extends EventEmitter {
       roundClosed: 0,
       notes: [],
       artifacts: [],
+      requester: this.pack.planner,
     };
     this.tasks.set(task.id, task);
+    this.bus.send({
+      round,
+      sender: this.pack.planner,
+      recipients: [owner],
+      type: 'task',
+      subject: task.title,
+      body: `${task.detail}\n验收标准：${task.acceptance}`,
+      payload: { title: task.title, acceptance: task.acceptance, deps: [] },
+      about: { taskId: task.id, carriedFrom: round },
+      dedupeKey: `${task.id}:task`,
+      priority: task.priority,
+    });
     this.emitEvent({ type: 'task.updated', round: round + 1, task: taskToDict(task) });
   }
 

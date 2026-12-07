@@ -34,6 +34,12 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
   ],
   "task_status": "done|partial|blocked|failed",
   "task_note": "状态说明",
+  "changes": [
+    {"path": "改动或新增的项目内相对路径", "kind": "create|modify|delete", "lines": "12-30"}
+  ],
+  "openQuestions": ["必须由他人确认才能继续的问题"],
+  "risks": ["已知风险"],
+  "followUps": ["建议下一轮跟进的事项"],
   "read_requests": ["需要读取的项目内相对路径"],
   "suggestions": ["下一轮建议"]
 }
@@ -299,6 +305,16 @@ export function normalizeRoleOutput(obj) {
   }
   let status = String(obj.task_status || 'partial').toLowerCase();
   if (!['done', 'partial', 'blocked', 'failed'].includes(status)) status = 'partial';
+  const changes = [];
+  for (const item of obj.changes || []) {
+    if (item && typeof item === 'object' && (item.path || item.file)) {
+      changes.push({
+        path: String(item.path || item.file).trim(),
+        kind: ['create', 'modify', 'delete'].includes(item.kind) ? item.kind : 'modify',
+        lines: String(item.lines || '').trim(),
+      });
+    }
+  }
   return {
     summary: String(obj.summary || '').trim(),
     artifacts,
@@ -306,6 +322,10 @@ export function normalizeRoleOutput(obj) {
     evidence: normalizeEvidence(obj.evidence),
     task_status: status,
     task_note: String(obj.task_note || '').trim(),
+    changes,
+    openQuestions: Array.isArray(obj.openQuestions) ? obj.openQuestions.map(String).slice(0, 8) : [],
+    risks: Array.isArray(obj.risks) ? obj.risks.map(String).slice(0, 8) : [],
+    followUps: Array.isArray(obj.followUps) ? obj.followUps.map(String).slice(0, 8) : [],
     read_requests: Array.isArray(obj.read_requests) ? obj.read_requests.map(String) : [],
     suggestions: Array.isArray(obj.suggestions) ? obj.suggestions.map(String) : [],
   };

@@ -5,7 +5,9 @@
  * 邮箱只保存未投递消息；需要回复的问题跨轮重复出现，直到被回答。
  */
 
-import { MESSAGE_TYPES, newId } from './models.js';
+import {
+  MESSAGE_SCHEMA, MESSAGE_TYPES, missingPayloadFields, newId,
+} from './models.js';
 
 export class MessageBus {
   constructor({ runId, roleIds, persist = null, maxPerRound = 40, maxBodyChars = 6000 }) {
@@ -20,20 +22,40 @@ export class MessageBus {
     this.questions = new Map();
     this.roundCounts = new Map();
     this.dropped = 0;
+    this.deduped = 0;
+    this.rejected = 0;
+    // dedupeKey → messageId：同一条交接/回执只发一次，避免重复派发。
+    this.dedupe = new Map();
   }
 
   send({
     round, sender, recipients, type, subject, body,
     thread = '', refs = [], artifacts = [], priority = 'P1', requiresReply = false,
+    about = null, payload = null, dedupeKey = '', replyTo = '',
   }) {
     let targets = Array.isArray(recipients) ? recipients.slice() : [recipients];
     if (targets.some((r) => r === 'team' || r === 'all' || r === '*')) {
       targets = this.roleIds.slice();
     }
+    const unknown = targets.filter((r) => r && !this.roleIds.includes(r));
+    if (unknown.length) this.rejected += 1;
     targets = [...new Set(targets)].filter((r) => this.roleIds.includes(r) && r !== sender);
     if (targets.length === 0) return null;
 
     const msgType = MESSAGE_TYPES.has(type) ? type : 'status';
+    const missing = missingPayloadFields(msgType, payload);
+    if (missing.length) {
+      this.rejected += 1;
+      return null;
+    }
+    const key = String(dedupeKey || '').trim();
+    if (key) {
+      const existing = this.dedupe.get(key);
+      if (existing) {
+        this.deduped += 1;
+        return this.messages.get(existing) || null;
+      }
+    }
     const count = this.roundCounts.get(round) || 0;
     if (count >= this.maxPerRound) {
       this.dropped += 1;
@@ -42,6 +64,7 @@ export class MessageBus {
 
     this.seq += 1;
     const message = {
+      schema: MESSAGE_SCHEMA,
       id: newId('msg'),
       runId: this.runId,
       round,
@@ -56,10 +79,16 @@ export class MessageBus {
       artifacts: artifacts.slice(),
       priority: ['P0', 'P1', 'P2'].includes(priority) ? priority : 'P1',
       requiresReply: Boolean(requiresReply),
+      about: about && typeof about === 'object' ? about : null,
+      payload: payload && typeof payload === 'object' ? payload : null,
+      dedupeKey: key,
+      replyTo: replyTo || '',
+      state: 'delivered',
       ts: Date.now() / 1000,
     };
     this.roundCounts.set(round, count + 1);
     this.messages.set(message.id, message);
+    if (key) this.dedupe.set(key, message.id);
     for (const role of targets) {
       if (!this.mailboxes.has(role)) this.mailboxes.set(role, []);
       this.mailboxes.get(role).push(message.id);
@@ -69,7 +98,13 @@ export class MessageBus {
     }
     if (msgType === 'answer') this.resolveQuestion(message);
     if (typeof this.persist === 'function') {
-      try { this.persist(this.toDict(message)); } catch { /* 落盘失败不阻断协作 */ }
+      try {
+        this.persist(MessageBus.toDict(message));
+      } catch (err) {
+        // 落盘失败不阻断协作，但要留痕，避免消息流水静默丢失。
+        this.persistErrors = (this.persistErrors || 0) + 1;
+        this.lastPersistError = err.message;
+      }
     }
     return message;
   }
@@ -138,6 +173,9 @@ export class MessageBus {
       total: this.messages.size,
       pendingQuestions: this.pendingQuestions().length,
       dropped: this.dropped,
+      deduped: this.deduped,
+      rejected: this.rejected,
+      persistErrors: this.persistErrors || 0,
     };
   }
 
