@@ -5,18 +5,21 @@ export function renderRoundReport(data) {
     `# 第 ${data.round} 轮报告`,
     '',
     `- 目标：${data.goal || '（未给出）'}`,
+    `- 计划来源：${data.planSource || '（未记录）'}`,
     `- 状态：${data.status || ''}`,
     `- 消息：${data.messageCount || 0} 条，待回复问题 ${data.pendingQuestions || 0} 个`,
     '',
     '## 任务',
     '',
-    '| ID | 负责人 | 标题 | 优先级 | 状态 |',
-    '| --- | --- | --- | --- | --- |',
+    '| ID | 负责人 | 标题 | 优先级 | 状态 | 依赖 | 证据 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
   ];
   for (const task of data.tasks || []) {
-    lines.push(`| ${task.id} | ${task.owner} | ${task.title} | ${task.priority} | ${task.status} |`);
+    const deps = (task.deps || []).join(',') || '-';
+    const evidence = (task.evidence || []).length;
+    lines.push(`| ${task.id} | ${task.owner} | ${task.title} | ${task.priority} | ${task.status} | ${deps} | ${evidence} |`);
   }
-  if (!data.tasks || data.tasks.length === 0) lines.push('| - | - | 本轮无任务 | - | - |');
+  if (!data.tasks || data.tasks.length === 0) lines.push('| - | - | 本轮无任务 | - | - | - | - |');
 
   lines.push('', '## 产出', '');
   if (data.artifacts && data.artifacts.length) {
@@ -55,6 +58,7 @@ export function renderFinalReport(state) {
     `- 项目：${state.project}`,
     `- 角色包：${state.packName}（${(state.roles || []).join(', ')}）`,
     `- Hermes 模式：${state.hermesMode}`,
+    `- 规划来源：${state.planSource || '（未记录）'}`,
     `- 轮次：${state.roundsCompleted} / ${state.maxRounds}`,
     `- 最终状态：${state.status}`,
     `- 停止原因：${state.stopReason}`,

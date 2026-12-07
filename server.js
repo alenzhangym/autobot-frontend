@@ -2597,6 +2597,8 @@ function gameForgeHermesConfig(body) {
     apiUrl: override.apiUrl || process.env.AUTOBOT_HERMES_API_URL || '',
     apiKey: override.apiKey || process.env.AUTOBOT_HERMES_API_KEY || '',
     timeoutSec: Number(override.timeoutSec || process.env.AUTOBOT_HERMES_TIMEOUT_SEC || 600),
+    // 每个角色一个命名会话（--continue），按项目目录隔离；首次调用自动创建并命名。
+    sessionMode: override.sessionMode || process.env.AUTOBOT_HERMES_SESSION_MODE || 'role',
   };
 }
 
@@ -2616,6 +2618,15 @@ app.post('/api/gameforge/sessions', (req, res) => {
       objective: typeof body.objective === 'string' ? body.objective : '',
       hermes: gameForgeHermesConfig(body),
       backend: { host: body.backendHost, token: body.token },
+      // P0-3：默认需要用户确认计划；AUTOBOT_GAMEFORGE_AUTO_APPROVE=1 或显式 autoApprove 可跳过。
+      requirePlanApproval: body.requirePlanApproval !== false,
+      autoApprove: Boolean(body.autoApprove) || process.env.AUTOBOT_GAMEFORGE_AUTO_APPROVE === '1',
+      // 规划默认由本机 hermes 制作人角色完成，不依赖服务端；需要时再切 server/auto。
+      plannerMode: body.plannerMode || process.env.AUTOBOT_GAMEFORGE_PLANNER || 'local',
+      // P0-5：每轮预算，可由调用方覆盖。
+      maxTasksPerRound: Number(body.maxTasksPerRound) || undefined,
+      maxRoleCallsPerRound: Number(body.maxRoleCallsPerRound) || undefined,
+      maxCallsPerRolePerRound: Number(body.maxCallsPerRolePerRound) || undefined,
     });
     if (result.error) return res.status(409).json(result);
     console.log(`[GameForge] started run=${result.runId} session=${sessionId} project=${projectDir}`);
@@ -2624,6 +2635,15 @@ app.post('/api/gameforge/sessions', (req, res) => {
     console.error('[GameForge] start failed:', err.message);
     return res.status(500).json({ error: err.message });
   }
+});
+
+// 计划确认：approve（按原计划执行）/ edit（按编辑后的任务执行）/ skip（跳过本轮）/ cancel（终止运行）。
+app.post('/api/gameforge/sessions/:id/plan-decision', (req, res) => {
+  const { action, tasks } = req.body || {};
+  const result = gameForgeManager.approvePlan(req.params.id, { action, tasks });
+  if (!result.ok) return res.status(409).json(result);
+  console.log(`[GameForge] plan decision action=${result.action} session=${req.params.id}`);
+  return res.json({ status: 'success', ...result });
 });
 
 app.get('/api/gameforge/sessions/:id', (req, res) => {

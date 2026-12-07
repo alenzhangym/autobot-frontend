@@ -16,7 +16,11 @@ export class GameForgeManager {
     this.logger = logger;
   }
 
-  start({ sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null }) {
+  start({
+    sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
+    requirePlanApproval = true, autoApprove = false, plannerMode = 'local',
+    maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
+  }) {
     if (!sessionId) throw new Error('sessionId is required');
     if (!projectDir) throw new Error('projectDir is required');
     const existing = this.runs.get(sessionId);
@@ -24,14 +28,23 @@ export class GameForgeManager {
       return { error: '该会话已有运行中的任务，请先停止', runId: existing.runId };
     }
 
+    const normalizedBackend = normalizeBackend(backend);
     const runId = `gf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const orchestrator = new Orchestrator({
       project: projectDir,
       outRoot: path.join(projectDir, '.gameforge'),
       runId,
+      sessionId,
       maxRounds,
       hermes,
       objective,
+      requirePlanApproval: autoApprove ? false : requirePlanApproval !== false,
+      plannerMode: ['local', 'server', 'auto'].includes(plannerMode) ? plannerMode : 'local',
+      maxTasksPerRound,
+      maxRoleCallsPerRound,
+      maxCallsPerRolePerRound,
+      // P1-2：仅在 plannerMode=server/auto 时使用；local 不依赖服务端。
+      remotePlanner: normalizedBackend,
     });
     const entry = {
       runId,
@@ -44,7 +57,7 @@ export class GameForgeManager {
       subscribers: new Set(),
       orchestrator,
       state: null,
-      backend: normalizeBackend(backend),
+      backend: normalizedBackend,
       mirrorChain: Promise.resolve(),
     };
     this.runs.set(sessionId, entry);
@@ -71,6 +84,13 @@ export class GameForgeManager {
     return { runId, sessionId, project: projectDir, maxRounds };
   }
 
+  /** P0-3：把用户对计划的确认/编辑/跳过/取消传给编排器。 */
+  approvePlan(sessionId, payload = {}) {
+    const entry = this.runs.get(sessionId);
+    if (!entry) return { ok: false, error: 'run not found' };
+    return entry.orchestrator.approvePlan(payload);
+  }
+
   publish(entry, event) {
     const enriched = { ...event, runId: entry.runId, ts: Date.now() };
     entry.events.push(enriched);
@@ -79,6 +99,7 @@ export class GameForgeManager {
       try { send(enriched); } catch { /* 单个订阅者异常不影响其它订阅者 */ }
     }
     this.mirror(entry, enriched);
+    this.mirrorPlan(entry, enriched);
     if (event.type === 'run.finished') {
       entry.status = event.state?.status || 'finished';
     }
@@ -127,6 +148,67 @@ export class GameForgeManager {
         }
       } catch (err) {
         this.logger.warn?.(`[gameforge] 消息回传失败: ${err.message}`);
+      }
+    });
+  }
+
+  /**
+   * P1-3：把任务图与轮次状态回传服务端，供历史查看与审计。
+   * 复用 messages 表（role=gameforge_plan），不新增表结构。
+   */
+  mirrorPlan(entry, event) {
+    if (!entry.backend || !entry.backend.host) return;
+    let snapshot = null;
+    if (event.type === 'plan.proposed') {
+      snapshot = {
+        kind: 'plan.proposed',
+        round: event.round,
+        goal: event.goal,
+        source: event.source,
+        timeoutSec: event.timeoutSec,
+        tasks: event.tasks || [],
+      };
+    } else if (event.type === 'plan.approved') {
+      snapshot = {
+        kind: 'plan.approved',
+        round: event.round,
+        goal: event.goal,
+        tasks: event.tasks || [],
+      };
+    } else if (event.type === 'round.finished') {
+      snapshot = {
+        kind: 'round.finished',
+        round: event.round,
+        goal: event.goal,
+        taskCount: event.taskCount,
+        passed: event.passed,
+        open: event.open,
+        artifactCount: event.artifactCount,
+        decisionSummary: event.decisionSummary,
+        caveats: event.caveats || [],
+      };
+    }
+    if (!snapshot) return;
+
+    entry.mirrorChain = entry.mirrorChain.then(async () => {
+      try {
+        const res = await fetch(`${entry.backend.host}/api/gameforge/sessions/${encodeURIComponent(entry.sessionId)}/plan`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${entry.backend.token}`,
+          },
+          body: JSON.stringify({
+            runId: entry.runId,
+            workspaceDir: entry.project,
+            plan: snapshot,
+          }),
+        });
+        if (!res.ok) {
+          this.logger.warn?.(`[gameforge] 任务图回传失败 HTTP ${res.status}`);
+        }
+      } catch (err) {
+        this.logger.warn?.(`[gameforge] 任务图回传失败: ${err.message}`);
       }
     });
   }

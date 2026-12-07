@@ -96,6 +96,41 @@ export class Workspace {
     return candidate;
   }
 
+  exists(relPath) {
+    try {
+      const target = this.safePath(relPath);
+      const stat = fs.statSync(target);
+      return stat.isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  /** 枚举可读的源码/文本文件（跳过二进制、依赖目录与产出目录），供现场侦察使用。 */
+  listSourceFiles({ maxFiles = 400, maxDepth = 8 } = {}) {
+    const result = [];
+    const walk = (dir, depth) => {
+      if (depth > maxDepth || result.length >= maxFiles) return;
+      for (const entry of sortedEntries(dir)) {
+        if (result.length >= maxFiles) return;
+        const full = path.join(dir, entry.name);
+        if (isIgnored(full)) continue;
+        if (entry.isDirectory()) {
+          walk(full, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        result.push({
+          rel: path.relative(this.root, full).split(path.sep).join('/'),
+          name: entry.name,
+          size: safeSize(full) || 0,
+        });
+      }
+    };
+    walk(this.root, 0);
+    return result;
+  }
+
   read(relPath, maxChars = 6000) {
     const target = this.safePath(relPath);
     let stat = null;

@@ -17,6 +17,8 @@ import { RunStore } from './store.js';
 import { Workspace, WorkspaceError, truncate } from './workspace.js';
 import { renderFinalReport, renderRoundReport } from './report.js';
 import * as prompts from './prompts.js';
+import { describeTasks, linkDependencies, blockedDeps, readyTasks } from './dag.js';
+import { runRecon, renderReconBrief } from './recon.js';
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
 
@@ -30,6 +32,18 @@ export class Orchestrator extends EventEmitter {
       maxArtifactChars: 40000,
       wallBudgetSec: 3600,
       objective: '',
+      // 每轮预算：任务数 / 角色调用数 / 单角色调用上限
+      maxTasksPerRound: 8,
+      maxRoleCallsPerRound: 10,
+      maxCallsPerRolePerRound: 3,
+      // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
+      requirePlanApproval: true,
+      planApprovalTimeoutSec: 1800,
+      // 规划来源：local=本机 hermes 的制作人角色直接规划（默认）；
+      // auto/server=优先服务端 LLM，失败回退本机 planning。
+      plannerMode: 'local',
+      // 服务端规划（可选）：{host, token}
+      remotePlanner: null,
       ...config,
     };
     this.workspace = new Workspace(config.project);
@@ -57,6 +71,7 @@ export class Orchestrator extends EventEmitter {
     );
     this.tasks = new Map();
     this.profile = {};
+    this.recon = null;
     this.projectBrief = '';
     this.startedAt = Date.now();
     this.round = 0;
@@ -68,6 +83,11 @@ export class Orchestrator extends EventEmitter {
     this.llmErrors = 0;
     this.parseFailures = 0;
     this.reviewFallbacks = 0;
+    this.remotePlanCalls = 0;
+    this.remotePlanErrors = 0;
+    this.planSource = '';
+    this.pendingPlan = null;
+    this.planTimer = null;
     this.status = 'running';
     this.stopReason = '';
     this.stopRequested = false;
@@ -76,12 +96,39 @@ export class Orchestrator extends EventEmitter {
   }
 
   emptyRoundCtx(round) {
-    return { round, artifacts: [], artifactContents: {}, verdicts: [], caveats: [], phase: 'plan' };
+    return {
+      round, artifacts: [], artifactContents: {}, verdicts: [], caveats: [], phase: 'plan',
+      attempted: new Set(), announced: new Set(), roleCalls: 0, llmCalls: 0, roleCallsByRole: {},
+      budgetExhausted: false, plan: null,
+    };
   }
 
   requestStop(reason = '用户手动停止') {
     this.stopRequested = true;
     this.stopReason = reason;
+    if (this.pendingPlan) {
+      const resolve = this.pendingPlan.resolve;
+      this.pendingPlan = null;
+      resolve({ action: 'cancel', reason });
+    }
+  }
+
+  /** 计划确认：前端调用（approve / edit / skip / cancel）。 */
+  approvePlan(payload = {}) {
+    const pending = this.pendingPlan;
+    if (!pending) return { ok: false, error: '当前没有待确认的计划' };
+    const action = String(payload.action || 'approve').toLowerCase();
+    if (!['approve', 'edit', 'skip', 'cancel'].includes(action)) {
+      return { ok: false, error: `未知动作: ${action}` };
+    }
+    const tasks = Array.isArray(payload.tasks) ? payload.tasks : null;
+    this.pendingPlan = null;
+    if (this.planTimer) {
+      clearTimeout(this.planTimer);
+      this.planTimer = null;
+    }
+    pending.resolve({ action, tasks });
+    return { ok: true, action, round: pending.round };
   }
 
   emitEvent(event) {
@@ -95,7 +142,7 @@ export class Orchestrator extends EventEmitter {
   }
 
   async run() {
-    this.log(`run=${this.runId} project=${this.workspace.root} mode=${this.hermes.config.mode}`);
+    this.log(`run=${this.runId} project=${this.workspace.root} mode=${this.hermes.config.mode} planner=${this.config.plannerMode}`);
     this.profile = this.workspace.scan();
     this.projectBrief = this.workspace.brief(this.profile);
     this.store.writeJson('project.json', this.profile);
@@ -114,9 +161,29 @@ export class Orchestrator extends EventEmitter {
       maxRounds: this.config.maxRounds,
       objective: this.config.objective || '',
       runDir: this.runDir,
+      plannerMode: this.config.plannerMode,
+      requirePlanApproval: Boolean(this.config.requirePlanApproval),
     });
 
     try {
+      // P0-1 现场侦察：在计划之前把项目里的真实问题收集成候选清单。
+      this.emitPhase(0, 'recon', '现场侦察');
+      this.recon = runRecon(this.workspace);
+      this.store.writeJson('recon.json', this.recon);
+      this.blackboard.add(
+        'fact',
+        '现场侦察',
+        `源文件 ${this.recon.scannedFiles} 个，标记 ${this.recon.markers} 处，空实现 ${this.recon.stubs} 处，候选 ${this.recon.candidates.length} 条`,
+        'recon',
+        0,
+      );
+      this.emitEvent({
+        type: 'recon',
+        summary: `扫描 ${this.recon.scannedFiles} 个源文件，发现标记 ${this.recon.markers} 处、空实现 ${this.recon.stubs} 处，形成 ${this.recon.candidates.length} 条候选`,
+        candidates: this.recon.candidates.slice(0, 20),
+        commits: (this.recon.commits || []).slice(0, 5),
+      });
+
       await this.hermes.start();
       for (let round = 1; round <= this.config.maxRounds; round += 1) {
         this.round = round;
@@ -133,25 +200,48 @@ export class Orchestrator extends EventEmitter {
         this.emitEvent({ type: 'round.started', round });
 
         this.roundCtx.phase = 'plan';
-        this.emitPhase(round, 'plan', '计划');
-        const plan = await this.runPlan(round);
+        this.emitEvent({ type: 'phase', round, phase: 'plan', label: '计划' });
+        let plan = await this.runPlan(round);
+
+        // P0-3 计划确认：先把任务与依赖展示给用户，确认/编辑后才执行。
+        const approval = await this.waitPlanApproval(round, plan);
+        if (approval.action === 'cancel') {
+          this.status = 'stopped';
+          this.stopReason = this.stopReason || '用户取消本轮计划';
+          break;
+        }
+        if (approval.action === 'skip') {
+          this.status = 'stopped';
+          this.stopReason = '用户跳过本轮计划';
+          this.roundCtx.caveats.push('用户跳过本轮计划，未执行任何任务');
+          this.emitEvent({
+            type: 'agent', round, phase: 'plan', role: 'system', roleName: '系统',
+            text: '用户选择跳过本轮计划，运行结束。',
+          });
+          this.finalizeRound(round, plan, { summary: '跳过执行' }, {
+            summary: '用户跳过本轮', continue: false, next_focus: '', carry_over: [], decisions: [],
+          });
+          break;
+        }
+        plan = approval.plan || plan;
+        this.roundCtx.plan = plan;
         this.applyPlan(round, plan);
+        this.emitEvent({
+          type: 'plan.approved',
+          round,
+          goal: plan.goal,
+          tasks: describeTasks(plan.tasks),
+        });
 
         this.roundCtx.phase = 'execute';
-        for (const roleId of this.pack.executionOrder) {
-          if (this.stopRequested) break;
-          if (this.wallExceeded()) break;
-          this.emitPhase(round, 'execute', `执行 · ${this.pack.roles[roleId].name}`);
-          this.roundCtx.phase = 'execute';
-          await this.runRoleTurn(round, roleId);
-        }
+        await this.runSchedule(round);
 
         this.roundCtx.phase = 'review';
-        this.emitPhase(round, 'review', '评审');
+        this.emitEvent({ type: 'phase', round, phase: 'review', label: '评审' });
         const review = await this.runReview(round);
 
         this.roundCtx.phase = 'decide';
-        this.emitPhase(round, 'decide', '决策');
+        this.emitEvent({ type: 'phase', round, phase: 'decide', label: '决策' });
         const decision = await this.runDecide(round, review);
 
         this.finalizeRound(round, plan, review, decision);
@@ -178,7 +268,12 @@ export class Orchestrator extends EventEmitter {
 
   emitPhase(round, phase, label) {
     this.emitEvent({ type: 'phase', round, phase, label });
-    this.emitEvent({ type: 'agent', round, phase, role: 'system', roleName: '系统', text: `第${round}轮 · ${label}阶段开始` });
+    if (round > 0) {
+      this.emitEvent({
+        type: 'agent', round, phase, role: 'system', roleName: '系统',
+        text: `第${round}轮 · ${label}阶段开始`,
+      });
+    }
   }
 
   // ── 计划 ──────────────────────────────────────────────────────────────
@@ -191,35 +286,114 @@ export class Orchestrator extends EventEmitter {
       const last = this.rounds[this.rounds.length - 1];
       history = `第${last.round}轮目标：${last.goal || ''}\n决策：${last.decisionSummary || ''}\n未闭合：${last.open || 0} 个`;
     }
-    const system = prompts.systemPrompt(producer, this.pack.charter(producer.id), this.pack.roleIds);
-    const user = prompts.planUserPrompt({
-      round,
-      maxRounds: this.config.maxRounds,
-      projectBrief: this.projectBrief,
-      blackboard: this.blackboard.digest(),
-      openTasks,
-      executionRoles: this.pack.executionRoles(),
-      history,
-      objective: this.config.objective,
-    });
-    const result = await this.callLlm(round, 'plan', producer.id, system, user, {
-      phase: 'plan',
-      round,
-      role: producer.id,
-      temperature: producer.temperature,
-      open_tasks: openTasks.map(taskToDict),
-      objective: this.config.objective || '',
-      profile: this.profileMeta(),
-    }, producer);
+    const reconBrief = renderReconBrief(this.recon);
+    let obj = null;
+    let source = 'local';
 
-    const obj = result.ok ? prompts.parseJsonLoose(result.text) : null;
-    if (!obj) {
-      if (result.ok) this.parseFailures += 1;
-      this.roundCtx.caveats.push('计划输出无法解析，使用确定性兜底计划');
-      return this.fallbackPlan(round, openTasks);
+    // P1-2：只有 plannerMode 允许时才走服务端；默认 local 由本机 hermes 制作人直接规划。
+    if (this.config.plannerMode !== 'local' && this.config.remotePlanner && this.config.remotePlanner.host) {
+      const remote = await this.requestRemotePlan(round, openTasks, history, reconBrief);
+      if (remote) {
+        obj = remote;
+        source = 'server';
+      }
     }
+
+    if (!obj) {
+      const system = prompts.systemPrompt(producer, this.pack.charter(producer.id), this.pack.roleIds);
+      const user = prompts.planUserPrompt({
+        round,
+        maxRounds: this.config.maxRounds,
+        projectBrief: this.projectBrief,
+        blackboard: this.blackboard.digest(),
+        openTasks,
+        executionRoles: this.pack.executionRoles(),
+        history,
+        objective: this.config.objective,
+        recon: reconBrief,
+      });
+      const result = await this.callLlm(round, 'plan', producer.id, system, user, {
+        phase: 'plan',
+        round,
+        role: producer.id,
+        temperature: producer.temperature,
+        open_tasks: openTasks.map(taskToDict),
+        objective: this.config.objective || '',
+        profile: this.profileMeta(),
+        recon_candidates: (this.recon?.candidates || []).slice(0, 40),
+      }, producer);
+
+      obj = result.ok ? prompts.parseJsonLoose(result.text) : null;
+      if (!obj) {
+        if (result.ok) this.parseFailures += 1;
+        this.roundCtx.caveats.push('计划输出无法解析，使用确定性兜底计划');
+        this.planSource = 'fallback';
+        return this.fallbackPlan(round, openTasks);
+      }
+    }
+
+    this.planSource = source;
+    return this.normalizePlan(round, obj, openTasks, source);
+  }
+
+  /** P1-2：调用服务端 LLM 做规划；任何失败都返回 null 交给本机回退。 */
+  async requestRemotePlan(round, openTasks, history, reconBrief) {
+    const planner = this.config.remotePlanner || {};
+    const url = `${String(planner.host || '').replace(/\/+$/, '')}/api/gameforge/plan`;
+    const roles = this.pack.executionOrder.map((id) => ({
+      id,
+      name: this.pack.roles[id].name,
+      title: this.pack.roles[id].title,
+      deliverables: this.pack.roles[id].deliverables,
+    }));
+    this.remotePlanCalls += 1;
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (planner.token) headers.Authorization = `Bearer ${planner.token}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: this.config.sessionId || this.runId,
+          round,
+          maxRounds: this.config.maxRounds,
+          objective: this.config.objective || '',
+          projectBrief: this.projectBrief,
+          projectProfile: this.profileMeta(),
+          blackboard: this.blackboard.digest(),
+          openTasks: openTasks.map(taskToDict),
+          history,
+          roles,
+          recon: {
+            brief: reconBrief,
+            candidates: (this.recon?.candidates || []).slice(0, 40),
+          },
+        }),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
+      }
+      const data = await res.json();
+      const plan = data?.plan || data;
+      if (!plan || typeof plan !== 'object') throw new Error('响应中没有 plan 字段');
+      this.log(`[${round}] 规划来源：服务端 LLM`);
+      return plan;
+    } catch (err) {
+      this.remotePlanErrors += 1;
+      this.roundCtx.caveats.push(`服务端规划不可用，回退本机 hermes：${String(err.message).slice(0, 160)}`);
+      this.log(`[${round}] 服务端规划失败：${err.message}`);
+      return null;
+    }
+  }
+
+  /** 计划归一化：负责人校验、候选落地、预算裁剪、ID 分配与依赖解析。 */
+  normalizePlan(round, obj, openTasks, source) {
+    const producer = this.pack.roles[this.pack.planner];
     const goal = String(obj.goal || '').trim() || `第${round}轮优化`;
-    const tasks = [];
+    const validRecon = new Set((this.recon?.candidates || []).map((c) => c.id));
+    const raw = [];
     for (const item of obj.tasks || []) {
       if (!item || typeof item !== 'object') continue;
       const owner = String(item.owner || '').trim();
@@ -229,22 +403,70 @@ export class Orchestrator extends EventEmitter {
         this.roundCtx.caveats.push(`计划任务「${title}」负责人非法(${owner})，已跳过`);
         continue;
       }
-      tasks.push({
+      const reconRefs = (Array.isArray(item.candidates) ? item.candidates : [])
+        .map((ref) => String(ref || '').trim())
+        .filter((ref) => validRecon.has(ref));
+      raw.push({
         title,
         owner,
         detail: String(item.detail || ''),
         acceptance: String(item.acceptance || ''),
-        priority: String(item.priority || 'P1'),
+        priority: ['P0', 'P1', 'P2'].includes(item.priority) ? item.priority : 'P1',
+        depsRaw: Array.isArray(item.deps) ? item.deps : [],
+        reconRefs,
       });
     }
+
+    // P0-5：单轮任务数预算，超出按优先级裁剪并记 caveat。
+    let selected = raw;
+    const maxTasks = Math.max(1, Number(this.config.maxTasksPerRound) || 8);
+    if (raw.length > maxTasks) {
+      const ranked = raw.slice().sort(
+        (a, b) => (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9),
+      );
+      selected = ranked.slice(0, maxTasks);
+      const dropped = ranked.slice(maxTasks);
+      this.roundCtx.caveats.push(
+        `本轮计划任务 ${raw.length} 个超出预算 ${maxTasks}，已顺延：${dropped.map((t) => t.title).join('、')}`,
+      );
+    }
+
+    // P0-1：有候选清单时，任务必须落地到候选；全部未落地时放行但留痕。
+    if (validRecon.size) {
+      const grounded = selected.filter((t) => t.reconRefs.length > 0);
+      const ungrounded = selected.filter((t) => t.reconRefs.length === 0);
+      if (grounded.length && ungrounded.length) {
+        this.roundCtx.caveats.push(
+          `以下任务未引用侦察候选，已丢弃：${ungrounded.map((t) => t.title).join('、')}`,
+        );
+        selected = grounded;
+      } else if (!grounded.length && ungrounded.length) {
+        this.roundCtx.caveats.push('本轮计划任务均未引用侦察候选，已放行但标记为未落地');
+      }
+    }
+
+    const tasks = selected.map((item, index) => ({
+      ...item,
+      id: `T${round}-${index + 1}`,
+      deps: [],
+    }));
+    const dagResult = linkDependencies(tasks, this.roundCtx.caveats);
+
     const decisions = Array.isArray(obj.decisions) ? obj.decisions : [];
     if (decisions.length) {
       const added = this.blackboard.addMany(decisions, producer.id, round);
       this.log(`[${round}] 新增团队决策 ${added} 条`);
     }
-    this.log(`[${round}] 目标：${goal}；新任务 ${tasks.length} 个`);
+    this.log(
+      `[${round}] 目标：${goal}；新任务 ${tasks.length} 个；依赖边 ${tasks.reduce((n, t) => n + t.deps.length, 0)} 条；来源 ${source}`
+      + `${dagResult.hasCycle ? '；已打断循环依赖' : ''}`,
+    );
     const taskLines = tasks.length
-      ? tasks.map((t) => `- ${this.pack.roles[t.owner]?.name || t.owner}：${t.title}（${t.priority}）`).join('\n')
+      ? tasks.map((t) => {
+        const depText = t.deps.length ? ` ← 依赖 ${t.deps.join(',')}` : '';
+        const cText = t.reconRefs.length ? ` [${t.reconRefs.join(',')}]` : '';
+        return `- ${this.pack.roles[t.owner]?.name || t.owner}：${t.title}（${t.priority}）${cText}${depText}`;
+      }).join('\n')
       : '- 本轮不新增任务，只续跑遗留问题';
     this.emitEvent({
       type: 'agent',
@@ -253,38 +475,133 @@ export class Orchestrator extends EventEmitter {
       role: producer.id,
       roleName: producer.name,
       title: '本轮计划',
-      text: `目标：${goal}\n${taskLines}`,
+      text: `目标：${goal}\n来源：${source === 'server' ? '服务端 LLM' : '本机 hermes'}\n${taskLines}`,
     });
-    return { goal, tasks, notes: String(obj.notes || '') };
+    return { goal, tasks, notes: String(obj.notes || ''), source };
   }
 
   fallbackPlan(round, openTasks) {
     if (openTasks.length) {
-      return { goal: `第${round}轮：收敛遗留任务`, tasks: [], notes: '兜底计划' };
+      return { goal: `第${round}轮：收敛遗留任务`, tasks: [], notes: '兜底计划', source: 'fallback' };
     }
-    const tasks = this.pack.executionOrder.map((roleId) => {
+    const candidates = (this.recon?.candidates || []).slice(0, 4);
+    if (candidates.length) {
+      const tasks = candidates.map((item, index) => ({
+        id: `T${round}-${index + 1}`,
+        title: `修复：${item.title}`.slice(0, 120),
+        owner: this.pack.executionOrder.includes(item.owner) ? item.owner : this.pack.executionOrder[0],
+        detail: `${item.file ? `${item.file}${item.line ? `:${item.line}` : ''} — ` : ''}${item.snippet || item.title}`,
+        acceptance: '给出定位依据、修复方案（或补丁）与可核对的证据（文件+行号）。',
+        priority: item.severity || 'P1',
+        deps: [],
+        depsRaw: [],
+        reconRefs: [item.id],
+      }));
+      return { goal: `第${round}轮：按侦察清单修复 ${tasks.length} 个问题`, tasks, notes: '兜底计划（侦察驱动）', source: 'fallback' };
+    }
+    const tasks = this.pack.executionOrder.map((roleId, index) => {
       const role = this.pack.roles[roleId];
       const deliverable = role.deliverables[0] || '本轮交付';
       return {
+        id: `T${round}-${index + 1}`,
         title: `${role.name}：${deliverable}`,
         owner: roleId,
         detail: `围绕项目现状产出${deliverable}。`,
-        acceptance: `交付物覆盖「${deliverable}」并能被 QA 按证据评审。`,
+        acceptance: `交付物覆盖「${deliverable}」，并附可核对证据。`,
         priority: 'P1',
+        depsRaw: [],
+        reconRefs: [],
       };
     });
-    return { goal: `第${round}轮：建立首轮基线`, tasks, notes: '兜底计划' };
+    return { goal: `第${round}轮：建立首轮基线`, tasks, notes: '兜底计划', source: 'fallback' };
+  }
+
+  /** P0-3：把计划展示给用户，等待确认/编辑/跳过；超时自动放行。 */
+  async waitPlanApproval(round, plan) {
+    if (!this.config.requirePlanApproval) return { action: 'approve', plan };
+    const timeoutSec = Math.max(10, Number(this.config.planApprovalTimeoutSec) || 1800);
+    this.log(`[${round}] 等待用户确认计划（${timeoutSec}s 超时自动放行）`);
+    const outcome = await new Promise((resolve) => {
+      this.pendingPlan = { round, plan, resolve };
+      this.planTimer = setTimeout(() => {
+        this.pendingPlan = null;
+        this.planTimer = null;
+        resolve({ action: 'timeout' });
+      }, timeoutSec * 1000);
+      this.emitEvent({
+        type: 'plan.proposed',
+        round,
+        goal: plan.goal,
+        notes: plan.notes || '',
+        source: plan.source || this.planSource || 'local',
+        timeoutSec,
+        tasks: describeTasks(plan.tasks),
+        recon: {
+          summary: `候选 ${(this.recon?.candidates || []).length} 条`,
+          candidates: (this.recon?.candidates || []).slice(0, 12),
+        },
+      });
+    });
+    if (outcome.action === 'timeout') {
+      this.roundCtx.caveats.push(`计划确认超时（${timeoutSec}s），按原计划自动执行`);
+      return { action: 'approve', plan };
+    }
+    if (outcome.action === 'cancel') return { action: 'cancel' };
+    if (outcome.action === 'skip') return { action: 'skip' };
+    if (outcome.action === 'edit') {
+      return { action: 'approve', plan: this.applyPlanEdits(round, plan, outcome.tasks) };
+    }
+    return { action: 'approve', plan };
+  }
+
+  /** 用户编辑：保留原任务 ID，未勾选的任务直接丢弃。 */
+  applyPlanEdits(round, plan, editedTasks) {
+    if (!Array.isArray(editedTasks) || editedTasks.length === 0) {
+      this.roundCtx.caveats.push('用户编辑后没有保留任何任务，本轮不执行');
+      return { ...plan, tasks: [] };
+    }
+    const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+    const tasks = [];
+    let index = 0;
+    for (const item of editedTasks) {
+      index += 1;
+      if (!item || typeof item !== 'object') continue;
+      const original = byId.get(String(item.id || ''));
+      const owner = String(item.owner || original?.owner || '').trim();
+      if (!this.pack.executionOrder.includes(owner)) {
+        this.roundCtx.caveats.push(`编辑后的任务「${item.title || original?.title || ''}」负责人非法，已跳过`);
+        continue;
+      }
+      tasks.push({
+        id: original?.id || `T${round}-E${index}`,
+        title: String(item.title || original?.title || '').trim(),
+        owner,
+        detail: String(item.detail ?? original?.detail ?? ''),
+        acceptance: String(item.acceptance ?? original?.acceptance ?? ''),
+        priority: ['P0', 'P1', 'P2'].includes(item.priority) ? item.priority : (original?.priority || 'P1'),
+        deps: [],
+        depsRaw: Array.isArray(item.deps) ? item.deps : (original?.deps || []),
+        reconRefs: Array.isArray(item.candidates) ? item.candidates.map(String) : (original?.reconRefs || []),
+      });
+    }
+    linkDependencies(tasks, this.roundCtx.caveats);
+    this.log(`[${round}] 用户编辑计划：保留 ${tasks.length} 个任务`);
+    return { ...plan, tasks };
   }
 
   applyPlan(round, plan) {
     plan.tasks.forEach((item, index) => {
+      const id = item.id || `T${round}-${index + 1}`;
       const task = {
-        id: `T${round}-${index + 1}`,
+        id,
         title: item.title,
         owner: item.owner,
         detail: item.detail || '',
         acceptance: item.acceptance || '',
         priority: item.priority || 'P1',
+        deps: Array.isArray(item.deps) ? item.deps.slice() : [],
+        reconRefs: Array.isArray(item.reconRefs) ? item.reconRefs.slice() : [],
+        evidence: [],
         status: 'todo',
         roundCreated: round,
         roundClosed: 0,
@@ -298,25 +615,146 @@ export class Orchestrator extends EventEmitter {
         recipients: [task.owner],
         type: 'task',
         subject: task.title,
-        body: `${task.detail}\n验收标准：${task.acceptance}`,
+        body: `${task.detail}\n验收标准：${task.acceptance}`
+          + `${task.deps.length ? `\n前置任务：${task.deps.join(',')}` : ''}`,
         priority: task.priority,
       });
       this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
     });
     this.roundCtx.goal = plan.goal || '';
+    this.roundCtx.plan = plan;
+    this.store.writeJson(`rounds/round-${String(round).padStart(2, '0')}-plan.json`, {
+      round,
+      goal: plan.goal || '',
+      source: plan.source || this.planSource || 'local',
+      notes: plan.notes || '',
+      tasks: describeTasks(plan.tasks),
+    });
   }
 
   // ── 执行 ──────────────────────────────────────────────────────────────
 
-  async runRoleTurn(round, roleId) {
+  /**
+   * P0-2：按依赖图调度执行。
+   *
+   * 只有依赖全部 done 的任务才可执行；每轮每个任务最多尝试一次，
+   * 一轮内多次扫描以便前置任务完成后立刻放行下游任务。
+   */
+  async runSchedule(round) {
+    const handledQuestions = new Set();
+    for (let pass = 0; pass < 12; pass += 1) {
+      if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
+      this.markDependencyBlocked(round);
+      const allTasks = [...this.tasks.values()];
+      const open = allTasks.filter((t) => isOpen(t) && t.roundCreated <= round);
+      if (open.length === 0 && this.bus.pendingQuestions().length === 0) break;
+      // 依赖解析必须在全量任务上做：已完成的前置任务不在 open 里。
+      const ready = readyTasks(allTasks).filter((t) => isOpen(t) && t.roundCreated <= round);
+      let progressed = false;
+      for (const roleId of this.pack.executionOrder) {
+        if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
+        const inbox = this.bus.collect(roleId);
+        const questions = inbox.filter((m) => m.type === 'question' && !handledQuestions.has(m.id));
+        const task = ready.find(
+          (t) => t.owner === roleId && !this.roundCtx.attempted.has(t.id) && t.status !== 'blocked',
+        ) || null;
+        if (!task && questions.length === 0) continue;
+        if (task) this.roundCtx.attempted.add(task.id);
+        for (const q of questions) handledQuestions.add(q.id);
+        const role = this.pack.roles[roleId];
+        if (!this.roundCtx.announced.has(roleId)) {
+          this.roundCtx.announced.add(roleId);
+          this.emitEvent({ type: 'phase', round, phase: 'execute', label: `执行 · ${role.name}` });
+          this.emitEvent({
+            type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
+            text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
+          });
+        }
+        this.roundCtx.phase = 'execute';
+        await this.runRoleTurn(round, roleId, task, inbox);
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
+
+    this.markDependencyBlocked(round);
+    const stuck = [...this.tasks.values()].filter(
+      (t) => isOpen(t) && t.roundCreated <= round && !this.roundCtx.attempted.has(t.id),
+    );
+    if (stuck.length) {
+      const msg = `本轮未执行 ${stuck.length} 个任务（依赖未满足或预算用尽），顺延下一轮：`
+        + stuck.map((t) => `${t.id}「${t.title}」`).join('、');
+      this.roundCtx.caveats.push(msg);
+      this.log(msg);
+      for (const task of stuck) {
+        if (task.status === 'in_progress') task.status = 'partial';
+        appendNote(task, '本轮未获得执行机会，顺延下一轮');
+        this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
+      }
+      // 死锁兜底：本轮一个任务都没跑起来，说明依赖链无法推进。
+      if (this.roundCtx.attempted.size === 0 && !this.roundCtx.budgetExhausted) {
+        const deadlock = '检测到调度死锁：所有未闭合任务的依赖都无法在本轮满足，已标记 blocked';
+        this.roundCtx.caveats.push(deadlock);
+        this.log(deadlock);
+        for (const task of stuck) {
+          task.status = 'blocked';
+          task.roundClosed = round;
+          appendNote(task, '依赖链无法推进，本轮标记阻塞');
+          this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
+        }
+      }
+    }
+  }
+
+  /** 依赖里出现失败/阻塞任务时，把下游任务一并标记阻塞。 */
+  markDependencyBlocked(round) {
+    const all = [...this.tasks.values()];
+    const byId = new Map(all.map((t) => [t.id, t]));
+    for (const task of all) {
+      if (!isOpen(task) || !task.deps || task.deps.length === 0) continue;
+      const bad = blockedDeps(task, byId);
+      if (bad.length === 0) continue;
+      task.status = 'blocked';
+      task.roundClosed = round;
+      appendNote(task, `前置任务未完成：${bad.join(', ')}`);
+      this.roundCtx.caveats.push(`任务 ${task.id}「${task.title}」因前置任务 ${bad.join(', ')} 未完成而阻塞`);
+      this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
+    }
+  }
+
+  /** 每轮预算：总调用数（含规划/评审/决策）+ 单角色调用数。 */
+  consumeRoleBudget(round, roleId) {
+    const ctx = this.roundCtx;
+    const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 10);
+    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    const roleCount = ctx.roleCallsByRole[roleId] || 0;
+    if (ctx.llmCalls >= maxRound || roleCount >= maxRole) {
+      if (!ctx.budgetExhausted) {
+        ctx.budgetExhausted = true;
+        const msg = `本轮调用预算已用尽（轮次 ${ctx.llmCalls}/${maxRound}，${roleId} ${roleCount}/${maxRole}），剩余任务顺延下一轮`;
+        ctx.caveats.push(msg);
+        this.log(msg);
+        this.emitEvent({
+          type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统', text: msg,
+        });
+      }
+      return false;
+    }
+    ctx.roleCalls += 1;
+    ctx.roleCallsByRole[roleId] = roleCount + 1;
+    return true;
+  }
+
+  async runRoleTurn(round, roleId, taskOverride = undefined, inboxOverride = undefined) {
     const role = this.pack.roles[roleId];
-    const inbox = this.bus.collect(roleId);
-    const task = this.pickTask(round, roleId);
+    const inbox = Array.isArray(inboxOverride) ? inboxOverride : this.bus.collect(roleId);
+    const task = taskOverride === undefined ? this.pickTask(round, roleId) : taskOverride;
     const hasQuestion = inbox.some((m) => m.type === 'question');
     if (!task && !hasQuestion) {
       this.log(`[${round}] ${roleId}: 无任务且无待回答问题，跳过`);
       return;
     }
+    if (!this.consumeRoleBudget(round, roleId)) return;
     if (task) task.status = 'in_progress';
     const roleState = this.contextStore.load(roleId);
     const contextText = this.contextBuilder.buildUserContext({
@@ -381,7 +819,7 @@ export class Orchestrator extends EventEmitter {
 
     if (output.read_requests.length && role.tools.includes('read_file')) {
       const files = this.readFiles(output.read_requests);
-      if (Object.keys(files).length) {
+      if (Object.keys(files).length && this.consumeRoleBudget(round, roleId)) {
         const extra = Object.entries(files).map(([p, c]) => `--- ${p} ---\n${c}`).join('\n\n');
         const user2 = prompts.roleUserPrompt({
           contextText: `${contextText}\n\n## 按需读取的文件内容\n${extra}`,
@@ -410,10 +848,21 @@ export class Orchestrator extends EventEmitter {
       });
     }
 
+    // P0-4：done 必须附可核对证据，否则降级 partial。
+    const evidence = this.validateEvidence(output.evidence, {
+      roleId,
+      task,
+      producedNames: output.artifacts.map((a) => a.name),
+    });
     if (task) {
+      task.evidence.push(...evidence);
       task.status = output.task_status;
       if (output.task_note) appendNote(task, output.task_note);
-      if (task.status === 'done' && produced === 0) {
+      if (task.status === 'done' && evidence.length === 0) {
+        task.status = 'partial';
+        appendNote(task, '声称完成但未提供可核对证据（文件+行号/命令+输出/交付物），按未完成处理');
+      }
+      if (task.status === 'done' && produced === 0 && evidence.length === 0) {
         task.status = 'partial';
         appendNote(task, '模型声称完成但没有交付物，按未完成处理');
       }
@@ -450,20 +899,53 @@ export class Orchestrator extends EventEmitter {
     const lines = [summary];
     if (task) lines.push(`任务：${task.title} → ${task.status}`);
     if (produced) lines.push(`产出 ${produced} 份：${task ? task.artifacts.slice(-produced).join('、') : ''}`);
+    if (evidence.length) lines.push(`证据：${prompts.renderEvidence(evidence)}`);
     if (sentMessages.length) lines.push(`通讯：\n${sentMessages.map((s) => `- → ${s}`).join('\n')}`);
     this.emitEvent({
       type: 'agent', round, phase: 'execute', role: roleId, roleName: role.name,
       title: task ? task.title : '答疑', text: lines.join('\n'),
     });
     this.log(
-      `[${round}] ${roleId}: ${task ? task.status : '仅答疑'}，产出 ${produced}，消息 ${output.messages.length}，${summary.slice(0, 60)}`,
+      `[${round}] ${roleId}: ${task ? task.status : '仅答疑'}，产出 ${produced}，证据 ${evidence.length}，消息 ${output.messages.length}，${summary.slice(0, 60)}`,
     );
+  }
+
+  /** 校验证据真实性：file 必须存在，artifact 必须是本轮真实产出，command 必须有命令与输出。 */
+  validateEvidence(items, { roleId, producedNames = [] }) {
+    const valid = [];
+    for (const ev of items || []) {
+      if (ev.kind === 'file') {
+        if (ev.path && this.workspace.exists(ev.path)) {
+          valid.push(ev);
+        } else {
+          this.roundCtx.caveats.push(`${roleId} 的证据引用了不存在的文件：${ev.path || '(空路径)'}`);
+        }
+      } else if (ev.kind === 'artifact') {
+        const hit = producedNames.includes(ev.name)
+          || (ev.name && producedNames.some((name) => name && ev.name.includes(name)));
+        if (hit) {
+          valid.push(ev);
+        } else {
+          this.roundCtx.caveats.push(`${roleId} 的 artifact 证据未对应本轮产出：${ev.name || '(未命名)'}`);
+        }
+      } else if (ev.kind === 'command') {
+        if (ev.command && (ev.output || ev.note)) {
+          valid.push(ev);
+        } else {
+          this.roundCtx.caveats.push(`${roleId} 的命令证据缺少命令或输出摘要`);
+        }
+      } else if (ev.note) {
+        valid.push(ev);
+      }
+    }
+    return valid;
   }
 
   pickTask(round, roleId) {
     const candidates = [...this.tasks.values()].filter((t) => (
       t.owner === roleId && t.roundCreated <= round
       && ['todo', 'in_progress', 'partial'].includes(t.status)
+      && !(t.deps || []).length
     ));
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9) || (a.id < b.id ? -1 : 1));
@@ -491,7 +973,7 @@ export class Orchestrator extends EventEmitter {
 
   async runReview(round) {
     const candidates = [...this.tasks.values()].filter((t) => (
-      t.roundCreated <= round && (isOpen(t) || t.roundClosed === round)
+      t.roundCreated <= round && t.status !== 'blocked' && (isOpen(t) || t.roundClosed === round)
     ));
     if (candidates.length === 0) return { summary: '本轮无任务，跳过评审', verdicts: [], fallback: false };
 
@@ -543,10 +1025,10 @@ export class Orchestrator extends EventEmitter {
         continue;
       }
       let status = verdict.status;
-      if (status === 'pass' && task.artifacts.length === 0) {
+      if (status === 'pass' && (task.evidence || []).length === 0) {
         status = 'partial';
-        verdict.reason = '通过判定缺少交付物证据';
-        verdict.defects = [...(verdict.defects || []), '任务没有登记任何交付物'];
+        verdict.reason = '通过判定缺少可核对证据';
+        verdict.defects = [...(verdict.defects || []), '任务没有登记任何证据（文件+行号 / 命令+输出 / artifact）'];
       }
       if (status === 'pass') {
         task.status = 'done';
@@ -665,6 +1147,9 @@ export class Orchestrator extends EventEmitter {
       detail: item.detail || '',
       acceptance: item.acceptance || '',
       priority: item.priority || 'P1',
+      deps: [],
+      reconRefs: [],
+      evidence: [],
       status: 'todo',
       roundCreated: round + 1,
       roundClosed: 0,
@@ -723,6 +1208,8 @@ export class Orchestrator extends EventEmitter {
     const data = {
       round,
       goal: plan.goal || '',
+      planSource: plan.source || this.planSource || 'local',
+      plan: plan.tasks ? describeTasks(plan.tasks) : [],
       status: 'completed',
       tasks: roundTasks.map(taskToDict),
       artifacts: this.roundCtx.artifacts.slice(),
@@ -731,6 +1218,7 @@ export class Orchestrator extends EventEmitter {
       nextFocus: decision.next_focus || '',
       messageCount: this.roundMessageCount(round),
       pendingQuestions: this.bus.pendingQuestions().length,
+      budget: this.roundBudgetReport(),
       caveats: this.roundCtx.caveats.slice(),
     };
     this.store.writeJson(`rounds/round-${String(round).padStart(2, '0')}.json`, data);
@@ -790,6 +1278,10 @@ export class Orchestrator extends EventEmitter {
     if (this.parseFailures) caveats.push(`模型输出解析失败 ${this.parseFailures} 次，已保存原文供人工复核。`);
     if (this.reviewFallbacks) caveats.push(`评审兜底 ${this.reviewFallbacks} 次，相关任务未被判定为通过。`);
     if (this.bus.dropped) caveats.push(`因单轮限流丢弃消息 ${this.bus.dropped} 条。`);
+    if (this.remotePlanErrors) caveats.push(`服务端规划不可用 ${this.remotePlanErrors} 次，已回退本机 hermes 规划。`);
+    if (this.recon && this.recon.candidates.length) {
+      caveats.push(`现场侦察候选 ${this.recon.candidates.length} 条，未闭环的候选会留在后续轮次继续处理。`);
+    }
 
     const state = {
       runId: this.runId,
@@ -801,6 +1293,20 @@ export class Orchestrator extends EventEmitter {
       maxRounds: this.config.maxRounds,
       status: this.status,
       stopReason: this.stopReason,
+      planSource: this.planSource || '',
+      plannerMode: this.config.plannerMode,
+      hermesSessionMode: this.hermes.sessionEnabled ? 'role' : 'none',
+      budget: {
+        maxTasksPerRound: this.config.maxTasksPerRound,
+        maxRoleCallsPerRound: this.config.maxRoleCallsPerRound,
+        maxCallsPerRolePerRound: this.config.maxCallsPerRolePerRound,
+      },
+      recon: this.recon ? {
+        scannedFiles: this.recon.scannedFiles,
+        markers: this.recon.markers,
+        stubs: this.recon.stubs,
+        candidateCount: this.recon.candidates.length,
+      } : null,
       rounds: this.rounds,
       tasks: [...this.tasks.values()].map(taskToDict),
       artifacts: this.artifacts.slice(),
@@ -810,6 +1316,8 @@ export class Orchestrator extends EventEmitter {
       llmErrors: this.llmErrors,
       parseFailures: this.parseFailures,
       reviewFallbacks: this.reviewFallbacks,
+      remotePlanCalls: this.remotePlanCalls,
+      remotePlanErrors: this.remotePlanErrors,
       caveats,
       durationSec: Math.round((Date.now() - this.startedAt) / 1000),
       runDir: this.runDir,
@@ -826,6 +1334,7 @@ export class Orchestrator extends EventEmitter {
   // ── 工具 ──────────────────────────────────────────────────────────────
 
   async callLlm(round, phase, tag, system, user, meta, role) {
+    this.roundCtx.llmCalls = (this.roundCtx.llmCalls || 0) + 1;
     const result = await this.hermes.complete({
       round, phase, tag, system, user,
       meta: { ...meta, temperature: role?.temperature ?? 0.4 },
@@ -877,12 +1386,25 @@ export class Orchestrator extends EventEmitter {
     return (Date.now() - this.startedAt) / 1000 > this.config.wallBudgetSec;
   }
 
+  roundBudgetReport() {
+    return {
+      llmCalls: this.roundCtx.llmCalls || 0,
+      roleCalls: this.roundCtx.roleCalls || 0,
+      maxRoleCallsPerRound: this.config.maxRoleCallsPerRound,
+      maxCallsPerRolePerRound: this.config.maxCallsPerRolePerRound,
+      byRole: { ...(this.roundCtx.roleCallsByRole || {}) },
+      attempted: [...(this.roundCtx.attempted || [])],
+      exhausted: Boolean(this.roundCtx.budgetExhausted),
+    };
+  }
+
   stateSnapshot() {
     return {
       runId: this.runId,
       project: this.workspace.root,
       status: this.status,
       stopReason: this.stopReason,
+      planSource: this.planSource || '',
       currentRound: this.round,
       rounds: this.rounds,
       tasks: [...this.tasks.values()].map(taskToDict),
@@ -892,6 +1414,8 @@ export class Orchestrator extends EventEmitter {
         llmErrors: this.llmErrors,
         parseFailures: this.parseFailures,
         reviewFallbacks: this.reviewFallbacks,
+        remotePlanCalls: this.remotePlanCalls,
+        remotePlanErrors: this.remotePlanErrors,
         messages: this.bus.stats(),
       },
     };
@@ -911,6 +1435,9 @@ export function taskToDict(task) {
     acceptance: task.acceptance,
     priority: task.priority,
     status: task.status,
+    deps: (task.deps || []).slice(),
+    reconRefs: (task.reconRefs || []).slice(),
+    evidence: (task.evidence || []).slice(),
     roundCreated: task.roundCreated,
     roundClosed: task.roundClosed,
     notes: task.notes.slice(),

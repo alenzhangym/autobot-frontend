@@ -1055,6 +1055,11 @@ function App() {
   // 运行在本地 sidecar 里，页面只负责订阅事件并把角色消息追加到消息流。
   const [gameforgeRun, setGameforgeRun] = useState(null) // { runId, status } | null
   const gameforgeEsRef = useRef(null)
+  // P0-3: 计划确认卡片（任务 + 依赖，可勾选/编辑后执行）。
+  const [gameforgePlan, setGameforgePlan] = useState(null)
+  const [gameforgePlanTasks, setGameforgePlanTasks] = useState([])
+  const [gameforgeRoles, setGameforgeRoles] = useState([])
+  const [gameforgePlanSubmitting, setGameforgePlanSubmitting] = useState(false)
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [showWsPicker, setShowWsPicker] = useState(false)
   // 2026-12-04: 代码任务不满足"本机前端 + 本地代理"时的说明弹窗；null = 关闭。
@@ -2935,13 +2940,32 @@ function App() {
       let event = null
       try { event = JSON.parse(e.data) } catch (err) { return }
       if (!event) return
-      if (event.type === 'agent') {
+      if (event.type === 'run.started') {
+        setGameforgeRoles(Array.isArray(event.roles) ? event.roles : [])
+      } else if (event.type === 'recon') {
+        const lines = [`现场侦察：${event.summary || ''}`]
+        if ((event.candidates || []).length) {
+          lines.push((event.candidates || []).slice(0, 8).map(c => `- ${c.id} ${c.title}${c.file ? `（${c.file}${c.line ? `:${c.line}` : ''}）` : ''}`).join('\n'))
+        }
+        appendGameforgeMessage('系统', lines.filter(Boolean).join('\n'))
+      } else if (event.type === 'plan.proposed') {
+        // P0-3: 计划先确认再执行；任务与依赖展示在确认卡片里。
+        setGameforgePlan(event)
+        setGameforgePlanTasks((event.tasks || []).map(t => ({ ...t, include: true })))
+        setIsLoading(true)
+      } else if (event.type === 'plan.approved') {
+        setGameforgePlan(null)
+        setGameforgePlanTasks([])
+        appendGameforgeMessage('系统', `计划已确认（第${event.round}轮）：${event.goal || ''}`)
+      } else if (event.type === 'agent') {
         appendGameforgeMessage(event.roleName || event.role || '角色', event.text)
       } else if (event.type === 'error') {
         appendGameforgeMessage('GameForge', event.message || '运行异常')
         if (event.fatal) {
           setIsLoading(false)
           setGameforgeRun(null)
+          setGameforgePlan(null)
+          setGameforgePlanTasks([])
           closeGameforgeStream()
         }
       } else if (event.type === 'run.finished') {
@@ -2955,6 +2979,8 @@ function App() {
         appendGameforgeMessage('GameForge', lines.filter(Boolean).join('\n'))
         setIsLoading(false)
         setGameforgeRun(null)
+        setGameforgePlan(null)
+        setGameforgePlanTasks([])
         closeGameforgeStream()
       }
     }
@@ -2989,6 +3015,8 @@ function App() {
     setInput('')
     setIsLoading(true)
     setIsCancelling(false)
+    setGameforgePlan(null)
+    setGameforgePlanTasks([])
     setMessages(prev => [...prev, { id: nextMsgId(), role: 'user', content: text }])
     if (!sessions.find(s => s.id === sessionId)) {
       setSessions(prev => [{
@@ -3036,6 +3064,61 @@ function App() {
       }])
       setIsLoading(false)
       setGameforgeRun(null)
+    }
+  }
+
+  /**
+   * P0-3：确认计划。approve=按原计划执行；edit=按勾选/编辑后的任务执行；
+   * skip=跳过本轮；cancel=终止本次运行。
+   */
+  const updateGameforgePlanTask = (index, patch) => {
+    setGameforgePlanTasks(prev => prev.map((t, i) => (i === index ? { ...t, ...patch } : t)))
+  }
+
+  const submitGameforgePlan = async (action) => {    if (!sessionId || gameforgePlanSubmitting) return
+    setGameforgePlanSubmitting(true)
+    try {
+      const payload = { action }
+      if (action === 'edit') {
+        payload.tasks = gameforgePlanTasks
+          .filter(t => t.include)
+          .map(t => ({
+            id: t.id,
+            title: t.title,
+            owner: t.owner,
+            detail: t.detail,
+            acceptance: t.acceptance,
+            priority: t.priority,
+            deps: t.deps,
+          }))
+        if (payload.tasks.length === 0) {
+          message.warning('至少保留一个任务，或选择「跳过本轮」')
+          setGameforgePlanSubmitting(false)
+          return
+        }
+      }
+      const res = await fetch(`${getLocalAgentBaseUrl()}/api/gameforge/sessions/${encodeURIComponent(sessionId)}/plan-decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || '计划确认失败')
+      if (action === 'edit') {
+        appendGameforgeMessage('系统', '计划已按编辑结果提交，开始执行。')
+      } else if (action === 'skip') {
+        appendGameforgeMessage('系统', '已跳过本轮计划。')
+        setIsLoading(false)
+      } else if (action === 'cancel') {
+        appendGameforgeMessage('系统', '已终止本次运行。')
+        setIsLoading(false)
+      }
+      setGameforgePlan(null)
+      setGameforgePlanTasks([])
+    } catch (e) {
+      message.error(`计划确认失败: ${e.message}`)
+    } finally {
+      setGameforgePlanSubmitting(false)
     }
   }
 
@@ -5346,6 +5429,80 @@ npm start`}
             Windows 也可以用 <Text code style={{ fontSize: 12 }}>scripts\frontend.ps1 start</Text>。
             后端地址沿用当前配置（仍指向服务器），不需要改。
           </p>
+        </div>
+      </Modal>
+
+      {/* ── 2026-12-07: 多角色开发计划确认（P0-3）── */}
+      <Modal
+        title={`多角色开发 · 第${gameforgePlan?.round || 1}轮计划确认`}
+        open={!!gameforgePlan}
+        closable={false}
+        maskClosable={false}
+        width={900}
+        footer={[
+          <Button key="cancel" danger onClick={() => submitGameforgePlan('cancel')} loading={gameforgePlanSubmitting}>终止运行</Button>,
+          <Button key="skip" onClick={() => submitGameforgePlan('skip')} loading={gameforgePlanSubmitting}>跳过本轮</Button>,
+          <Button key="edit" onClick={() => submitGameforgePlan('edit')} loading={gameforgePlanSubmitting}>按编辑执行</Button>,
+          <Button key="approve" type="primary" onClick={() => submitGameforgePlan('approve')} loading={gameforgePlanSubmitting}>开始执行</Button>,
+        ]}
+      >
+        <div style={{ color: '#b8b1a3', fontSize: 13, lineHeight: 1.8 }}>
+          <div>
+            <Text strong style={{ color: '#e8e2d6' }}>本轮目标：</Text>
+            {gameforgePlan?.goal || '（未给出）'}
+          </div>
+          <div style={{ color: '#8a8378', fontSize: 12, marginTop: 4 }}>
+            规划来源：{gameforgePlan?.source === 'server' ? '服务端 LLM' : '本机 hermes'} · 依赖按前置任务完成后放行 ·
+            {gameforgePlan?.timeoutSec ? ` ${gameforgePlan.timeoutSec}s 内未确认将自动执行` : ''}
+          </div>
+          {gameforgePlan?.recon?.summary && (
+            <div style={{ color: '#8a8378', fontSize: 12, marginTop: 2 }}>
+              现场侦察：{gameforgePlan.recon.summary}
+            </div>
+          )}
+        </div>
+        <div style={{ marginTop: 12, maxHeight: 420, overflowY: 'auto' }}>
+          {(gameforgePlanTasks || []).length === 0 && (
+            <div style={{ color: '#8a8378', fontSize: 13 }}>本轮没有新任务，确认后只续跑遗留任务。</div>
+          )}
+          {(gameforgePlanTasks || []).map((task, index) => (
+            <div
+              key={task.id || index}
+              style={{
+                display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                border: '1px solid #2a2620', borderRadius: 6, padding: '8px 10px', marginBottom: 8,
+                opacity: task.include ? 1 : 0.45,
+              }}
+            >
+              <Checkbox
+                checked={task.include !== false}
+                onChange={(e) => updateGameforgePlanTask(index, { include: e.target.checked })}
+              />
+              <Tag color="default" style={{ marginInlineEnd: 0 }}>{task.id || '-'}</Tag>
+              <Input
+                size="small"
+                value={task.title || ''}
+                onChange={(e) => updateGameforgePlanTask(index, { title: e.target.value })}
+                style={{ flex: 1, minWidth: 240 }}
+              />
+              <Select
+                size="small"
+                value={task.owner}
+                style={{ width: 168 }}
+                onChange={(value) => updateGameforgePlanTask(index, { owner: value })}
+                options={(gameforgeRoles || [])
+                  .filter((r) => r.id !== 'producer')
+                  .map((r) => ({ value: r.id, label: `${r.name}（${r.id}）` }))}
+              />
+              <Tag color={task.priority === 'P0' ? 'red' : task.priority === 'P1' ? 'gold' : 'default'}>
+                {task.priority || 'P1'}
+              </Tag>
+              <span style={{ color: '#8a8378', fontSize: 12 }}>
+                依赖：{((task.depTitles || []).join('、')) || '无'}
+                {task.candidates && task.candidates.length ? ` · 候选 ${task.candidates.join(',')}` : ''}
+              </span>
+            </div>
+          ))}
         </div>
       </Modal>
 

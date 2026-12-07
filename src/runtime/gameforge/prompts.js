@@ -5,14 +5,17 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 {
   "goal": "本轮目标，一句话",
   "tasks": [
-    {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2"}
+    {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2", "deps": [1], "candidates": ["R1"]}
   ],
   "decisions": [{"key": "决策名", "value": "决策内容"}],
   "notes": "补充说明，可为空"
 }
 要求：
 - tasks 只分配给执行角色，不分配给自己。
+- 任务必须来自「现场侦察候选清单」：用 candidates 填候选项 ID；清单为空时才可自由提出。
+- deps 只能引用本轮其它任务，填任务序号（从 1 开始）或任务标题；没有依赖填 []。
 - 每个任务必须有可验证的验收标准；无法验证的任务不要派发。
+- 一个任务必须能被一个角色在一轮内完成，否则拆成有依赖关系的多个任务。
 - 如果没有新任务，tasks 返回空数组。`;
 
 export const ROLE_CONTRACT = `# 输出契约（执行阶段）
@@ -23,6 +26,11 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
   "messages": [
     {"to": "角色ID 或 team", "type": "question|answer|proposal|review|status", "subject": "主题", "body": "正文", "thread": "可选", "requiresReply": false}
   ],
+  "evidence": [
+    {"kind": "file", "path": "项目内相对路径", "lines": "12-30", "note": "证明哪条验收标准"},
+    {"kind": "command", "command": "实际执行的命令", "output": "输出摘要", "note": "证明了什么"},
+    {"kind": "artifact", "name": "本次产出的文件名.md", "note": "证明什么"}
+  ],
   "task_status": "done|partial|blocked|failed",
   "task_note": "状态说明",
   "read_requests": ["需要读取的项目内相对路径"],
@@ -30,7 +38,9 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 }
 要求：
 - artifacts 必须是可直接落盘的文本（Markdown / JSON / diff 文本）。
-- 只有确实完成验收标准时 task_status 才能是 done。
+- 声称 task_status=done 时必须至少给出一条可核对证据；没有证据只能给 partial。
+- file 证据的路径必须真实存在于项目内，行号必须能核对；不得编造路径、命令或输出。
+- artifact 证据必须是本次 artifacts 中真实产出的文件。
 - 需要读取代码时，把路径放进 read_requests，系统会读取后再给你一次作答机会。`;
 
 export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
@@ -38,12 +48,13 @@ export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
 {
   "summary": "评审摘要",
   "verdicts": [
-    {"task_id": "任务ID", "status": "pass|partial|fail", "reason": "判定理由", "defects": ["缺陷1", "缺陷2"]}
+    {"task_id": "任务ID", "status": "pass|partial|fail", "evidence_check": "证据是否充分，缺什么", "reason": "判定理由", "defects": ["缺陷1", "缺陷2"]}
   ]
 }
 要求：
-- 只能依据交付物与验收标准判定，不得凭印象给 pass。
-- 缺少证据时判 partial，并在 defects 中写明缺少什么证据。`;
+- 只能依据交付物、证据（文件+行号 / 命令+输出 / artifact）与验收标准判定，不得凭印象给 pass。
+- 任务没有可核对证据时一律判 partial，并在 evidence_check 中写明缺少什么证据。
+- 证据与结论矛盾时必须判 fail 并指出矛盾点。`;
 
 export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
 只输出如下 JSON：
@@ -78,7 +89,7 @@ ${roster}
 6. 不确定的内容必须显式标注「待验证」，不能伪装成已验证结论。`;
 }
 
-export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history, objective }) {
+export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history, objective, recon }) {
   const openText = (openTasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
     .join('\n') || '（无遗留任务）';
@@ -93,6 +104,9 @@ ${projectBrief}
 ${objectiveText}
 # 团队决策与约束
 ${blackboard}
+
+# 现场侦察候选清单（任务只能从这里选）
+${recon || '（本轮未执行现场侦察）'}
 
 # 上一轮结论
 ${history || '（这是第一轮）'}
@@ -124,6 +138,7 @@ export function reviewUserPrompt({ round, tasks, artifacts, blackboard }) {
     `### ${task.id} [${task.owner}] ${task.title}\n`
     + `- 状态: ${task.status}\n- 验收标准: ${task.acceptance}\n`
     + `- 交付物: ${(task.artifacts || []).join(', ') || '（无）'}\n`
+    + `- 证据: ${renderEvidence(task.evidence)}\n`
     + `- 备注: ${(task.notes || []).join('；') || '（无）'}`
   ));
   const artifactBlocks = Object.entries(artifacts || {}).map(([p, content]) => `--- ${p} ---\n${content}`);
@@ -246,11 +261,45 @@ export function normalizeRoleOutput(obj) {
     summary: String(obj.summary || '').trim(),
     artifacts,
     messages,
+    evidence: normalizeEvidence(obj.evidence),
     task_status: status,
     task_note: String(obj.task_note || '').trim(),
     read_requests: Array.isArray(obj.read_requests) ? obj.read_requests.map(String) : [],
     suggestions: Array.isArray(obj.suggestions) ? obj.suggestions.map(String) : [],
   };
+}
+
+export function normalizeEvidence(items) {
+  const result = [];
+  for (const item of items || []) {
+    if (typeof item === 'string' && item.trim()) {
+      result.push({ kind: 'note', note: item.trim().slice(0, 400) });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const kind = ['file', 'command', 'artifact'].includes(item.kind) ? item.kind : 'note';
+    result.push({
+      kind,
+      path: String(item.path || '').trim(),
+      lines: String(item.lines || '').trim(),
+      command: String(item.command || '').trim(),
+      output: String(item.output || '').trim().slice(0, 600),
+      name: String(item.name || '').trim(),
+      note: String(item.note || '').trim().slice(0, 400),
+    });
+  }
+  return result;
+}
+
+export function renderEvidence(evidence) {
+  const items = evidence || [];
+  if (!items.length) return '（无证据）';
+  return items.map((ev) => {
+    if (ev.kind === 'file') return `文件 ${ev.path}${ev.lines ? `:${ev.lines}` : ''}`;
+    if (ev.kind === 'command') return `命令 \`${ev.command}\` → ${ev.output || '（无输出摘要）'}`;
+    if (ev.kind === 'artifact') return `交付物 ${ev.name}`;
+    return ev.note || '（说明）';
+  }).join('；');
 }
 
 export function normalizeReviewOutput(obj) {
@@ -262,6 +311,7 @@ export function normalizeReviewOutput(obj) {
     verdicts.push({
       task_id: String(item.task_id || ''),
       status: valid.has(status) ? status : 'partial',
+      evidence_check: String(item.evidence_check || ''),
       reason: String(item.reason || ''),
       defects: Array.isArray(item.defects) ? item.defects.map(String) : [],
     });

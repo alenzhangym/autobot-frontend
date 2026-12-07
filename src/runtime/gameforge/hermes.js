@@ -12,6 +12,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { spawn, execFileSync } from 'child_process';
 
 export class HermesError extends Error {}
@@ -20,8 +21,12 @@ export const DEFAULT_HERMES_CONFIG = {
   mode: 'cli',
   // 本机 hermes 可执行命令：One-shot 模式（-z）只回最终回答，适合每个角色一次调用。
   // 如本机形态不同，可用 AUTOBOT_HERMES_COMMAND 覆盖，支持 {project} {role} {round}
-  // {prompt} {prompt_file} 占位符；未引用 {prompt} 时提示词作为最后一个参数追加。
-  command: 'hermes --in {project} -z',
+  // {prompt} {prompt_file} {session} 占位符；未引用 {prompt} 时提示词作为最后一个参数追加。
+  command: 'hermes --in {project} {session} -z',
+  // 会话复用：role=每个角色一个命名会话（--continue），none=每次全新会话。
+  // 命名会话按「项目目录 + 角色」确定，因此同一项目的多次运行会接着上次的上下文继续，
+  // hermes 自身会记住历史；首次调用会自动创建会话并重命名。
+  sessionMode: 'role',
   // 可选：本机 hermes 以服务形态运行时填地址（不填 model，仍由 hermes 决定）
   apiUrl: '',
   apiKey: '',
@@ -38,6 +43,9 @@ export class HermesService {
     this.logger = logger;
     this.callNo = 0;
     this.mock = new MockHermes();
+    // 命令模板没写 {session} 时禁用会话复用（保持旧行为，不报错）。
+    this.sessionEnabled = this.config.sessionMode === 'role'
+      && String(this.config.command || '').includes('{session}');
   }
 
   async start() {
@@ -77,6 +85,11 @@ export class HermesService {
         );
       }
       this.log(`Hermes CLI 已就绪: ${this.config.command}`);
+      if (this.sessionEnabled) {
+        this.log('Hermes 会话复用已开启：每个角色一个命名会话，按项目目录隔离并跨运行保留');
+      } else if (this.config.sessionMode === 'role') {
+        this.log('命令模板未包含 {session}，持久会话已禁用（每次全新会话）');
+      }
     }
   }
 
@@ -84,23 +97,32 @@ export class HermesService {
 
   async complete({ round, phase, tag, system, user, meta }) {
     const attempts = Math.max(1, (this.config.retries ?? 1) + 1);
+    const sessionName = this.config.mode === 'cli' && this.sessionEnabled
+      ? this.sessionName(meta?.role)
+      : '';
     let lastError = '';
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       const started = Date.now();
       try {
         let text = '';
         if (this.config.mode === 'mock') text = this.mock.respond(system, user, meta);
-        else if (this.config.mode === 'cli') text = await this.completeCli(system, user, meta);
+        else if (this.config.mode === 'cli') text = await this.completeCli(system, user, meta, sessionName);
         else if (this.config.mode === 'http') text = await this.completeHttp(system, user, meta);
         else throw new HermesError(`未知 Hermes 模式: ${this.config.mode}`);
         const durationMs = Date.now() - started;
         this.callNo += 1;
         try {
           this.store.saveCall({
-            round, phase, tag: `${tag}-${this.callNo}`, system, user, response: text, meta,
+            round,
+            phase,
+            tag: `${tag}-${this.callNo}`,
+            system,
+            user,
+            response: text,
+            meta: { ...(meta || {}), session: sessionName },
           });
         } catch { /* 留痕失败不影响主流程 */ }
-        return { text, durationMs, error: '', mode: this.config.mode };
+        return { text, durationMs, error: '', mode: this.config.mode, session: sessionName };
       } catch (err) {
         lastError = `${err.name || 'Error'}: ${err.message}`;
         this.log(`Hermes 调用失败（第 ${attempt}/${attempts} 次）: ${lastError}`);
@@ -148,43 +170,136 @@ export class HermesService {
 
   /**
    * 每个角色一次 hermes 调用：不经 shell 直接以参数数组执行（提示词不拼进命令行字符串，
-   * 免去引号/换行转义问题）。模板里可用 {project} {role} {round} {prompt} {prompt_file}；
-   * 未显式引用 {prompt} 时，提示词作为最后一个参数追加（对应 `hermes -z PROMPT` 形态）。
+   * 免去引号/换行转义问题）。模板里可用 {project} {role} {round} {prompt} {prompt_file}
+   * {session}；未显式引用 {prompt} 时，提示词作为最后一个参数追加。
+   *
+   * 会话复用：带 {session} 时先尝试 `-c <name>` 继续该角色的会话；本机还没有这个
+   * 命名会话（首次运行）时，退回一次全新调用，随后把刚创建的会话重命名，
+   * 之后同一「项目 + 角色」的每次调用都会接着历史继续。
    */
-  async completeCli(system, user, meta) {
+  async completeCli(system, user, meta, sessionName = '') {
     const prompt = `${system}\n\n${user}`;
     const promptFile = path.join(this.store.callsDir, `prompt-${Date.now()}.txt`);
     fs.writeFileSync(promptFile, prompt, 'utf-8');
 
+    if (!sessionName) {
+      const fresh = await this.executeCli(prompt, promptFile, meta, '');
+      if (fresh.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${fresh.code}: ${fresh.tail}`);
+      if (!fresh.text) throw new HermesError('Hermes CLI 未返回 stdout');
+      return fresh.text;
+    }
+
+    const continued = await this.executeCli(prompt, promptFile, meta, sessionName);
+    if (continued.code === 0 && continued.text) {
+      this.log(`[${meta?.role || 'role'}] 继续会话 ${sessionName}`);
+      return continued.text;
+    }
+    if (!continued.missing) {
+      throw new HermesError(`Hermes CLI 退出码 ${continued.code}: ${continued.tail}`);
+    }
+
+    // 会话尚不存在：先跑一次全新会话，再重命名，供后续轮次继续。
+    const created = await this.executeCli(prompt, promptFile, meta, '');
+    if (created.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${created.code}: ${created.tail}`);
+    if (!created.text) throw new HermesError('Hermes CLI 未返回 stdout');
+    if (this.renameLatestSession(sessionName)) {
+      this.log(`[${meta?.role || 'role'}] 已建立持久会话 ${sessionName}`);
+    } else {
+      this.log(`[${meta?.role || 'role'}] 会话命名失败，本轮结果不受影响，下一轮会重新建立会话`);
+    }
+    return created.text;
+  }
+
+  /** 会话名：按「项目目录 + 角色」确定，同一项目的多次运行会继续同一个会话。 */
+  sessionName(role) {
+    const tag = crypto.createHash('sha1').update(this.projectDir).digest('hex').slice(0, 8);
+    const base = path.basename(this.projectDir).replace(/[^0-9A-Za-z\u4e00-\u9fa5._-]+/g, '-').slice(0, 24) || 'proj';
+    const roleId = String(role || 'role').replace(/[^0-9A-Za-z._-]+/g, '-').slice(0, 24) || 'role';
+    return `gf-${base}-${tag}-${roleId}`;
+  }
+
+  /** 把 hermes 最近创建的会话重命名为角色会话名。 */
+  renameLatestSession(name) {
+    const tokens = splitCommand(String(this.config.command || ''));
+    const bin = tokens[0];
+    if (!bin) return false;
+    try {
+      const listed = execFileSync(bin, [
+        'sessions', 'list', '--all', '--workspace', this.projectDir, '--limit', '5',
+      ], { encoding: 'utf-8', timeout: 30000, windowsHide: true });
+      const id = parseLatestSessionId(listed);
+      if (!id) {
+        this.log('未能从 hermes sessions 列表解析出会话 ID，本轮跳过命名');
+        return false;
+      }
+      execFileSync(bin, ['sessions', 'rename', id, name], {
+        encoding: 'utf-8', timeout: 30000, windowsHide: true,
+      });
+      return true;
+    } catch (err) {
+      this.log(`会话重命名失败：${err.message}`);
+      return false;
+    }
+  }
+
+  buildCliArgs(prompt, promptFile, meta, sessionName) {
     const tokens = splitCommand(String(this.config.command || ''));
     if (tokens.length === 0) throw new HermesError('CLI 模式需要配置 command');
     const [bin, ...rest] = tokens;
     const usesPromptArg = rest.some((arg) => arg.includes('{prompt}'));
     const usesPromptFile = rest.some((arg) => arg.includes('{prompt_file}'));
-    const args = rest.map((arg) => arg
-      .replaceAll('{prompt_file}', promptFile)
-      .replaceAll('{project}', this.projectDir)
-      .replaceAll('{role}', String(meta?.role || ''))
-      .replaceAll('{round}', String(meta?.round || ''))
-      .replaceAll('{prompt}', prompt));
+    const args = [];
+    for (const arg of rest) {
+      if (arg === '{session}') {
+        // 单独占位时展开成多个参数，避免把 "-c name" 当一个参数传进去
+        if (sessionName) args.push('-c', sessionName);
+        continue;
+      }
+      const value = arg
+        .replaceAll('{prompt_file}', promptFile)
+        .replaceAll('{project}', this.projectDir)
+        .replaceAll('{role}', String(meta?.role || ''))
+        .replaceAll('{round}', String(meta?.round || ''))
+        .replaceAll('{session}', sessionName || '')
+        .replaceAll('{prompt}', prompt);
+      if (value !== '') args.push(value);
+    }
     if (!usesPromptArg && !usesPromptFile) args.push(prompt);
+    return { bin, args };
+  }
 
+  async executeCli(prompt, promptFile, meta, sessionName) {
+    const { bin, args } = this.buildCliArgs(prompt, promptFile, meta, sessionName);
     const result = await runProcess(bin, args, {
       cwd: this.projectDir,
       timeoutMs: this.config.timeoutSec * 1000,
     });
-    if (result.code !== 0) {
-      const tail = (result.stderr || result.stdout || '').trim().slice(-1200);
-      throw new HermesError(`Hermes CLI 退出码 ${result.code}: ${tail}`);
-    }
-    const text = (result.stdout || '').trim();
-    if (!text) throw new HermesError('Hermes CLI 未返回 stdout');
-    return unwrapResponse(text);
+    const stdout = (result.stdout || '').trim();
+    const stderr = (result.stderr || '').trim();
+    return {
+      code: result.code,
+      text: stdout ? unwrapResponse(stdout) : '',
+      missing: /No session found matching/i.test(`${stderr}\n${stdout}`),
+      tail: (stderr || stdout).slice(-1200),
+    };
   }
 
   log(message) {
     this.logger(`[hermes] ${message}`);
   }
+}
+
+/** 从 `hermes sessions list` 表格里取最近一条会话 ID（分隔线后的首个数据行末列）。 */
+function parseLatestSessionId(output) {
+  const lines = String(output || '').split(/\r?\n/).map((line) => line.trim());
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!lines[i].startsWith('\u2500')) continue;
+    const row = lines[i + 1];
+    if (!row) return null;
+    const token = row.split(/\s+/).pop();
+    return token && token.length > 8 ? token : null;
+  }
+  return null;
 }
 
 /** 判断本机能否解析到该可执行文件（绝对路径直接看文件是否存在）。 */
@@ -290,6 +405,7 @@ export class MockHermes {
     const round = Number(meta?.round || 1);
     const openTasks = meta?.open_tasks || [];
     const profile = meta?.profile || {};
+    const recon = Array.isArray(meta?.recon_candidates) ? meta.recon_candidates : [];
     const stack = (profile.stacks || []).slice(0, 2).join('、') || '未知技术栈';
     const objective = String(meta?.objective || '').trim();
     if (openTasks.length) {
@@ -308,6 +424,7 @@ export class MockHermes {
         notes: '无遗留任务，本轮只做复核。',
       };
     }
+    const pick = (index) => (recon[index] ? [recon[index].id] : []);
     return {
       goal: objective ? `第1轮：${objective.slice(0, 60)}` : '第1轮：建立可玩核心循环并完成首轮质量门禁',
       tasks: [
@@ -317,6 +434,8 @@ export class MockHermes {
           detail: `基于项目现状（${stack}）产出核心循环、数值目标与验收标准。`,
           acceptance: '给出核心循环图、关键数值表、可量化验收标准。',
           priority: 'P0',
+          deps: [],
+          candidates: pick(0),
         },
         {
           title: '评估客户端实现方案与风险',
@@ -324,6 +443,8 @@ export class MockHermes {
           detail: '结合现有代码结构给出实现路径、改动面与性能风险。',
           acceptance: '列出改动文件/模块、关键接口、风险与回滚方案。',
           priority: 'P0',
+          deps: [],
+          candidates: pick(1),
         },
         {
           title: '制定表现与资源规范',
@@ -331,6 +452,8 @@ export class MockHermes {
           detail: '明确美术风格、资源规格、性能预算与 UI 反馈要求。',
           acceptance: '给出资源清单、命名规范、性能预算与验收口径。',
           priority: 'P1',
+          deps: [],
+          candidates: pick(2),
         },
         {
           title: '建立测试计划与发布门禁',
@@ -338,6 +461,8 @@ export class MockHermes {
           detail: '覆盖功能、性能、兼容性与回归风险，定义发布门禁。',
           acceptance: '测试用例清单、性能指标、门禁条件、回滚触发条件。',
           priority: 'P0',
+          deps: [],
+          candidates: pick(3),
         },
       ],
       decisions: [
@@ -415,6 +540,11 @@ export class MockHermes {
       summary: `${role} 完成「${taskTitle}」的第${round}轮交付。`,
       artifacts: [{ name: `${role}-round${round}.md`, content }],
       messages,
+      evidence: [{
+        kind: 'artifact',
+        name: `${role}-round${round}.md`,
+        note: 'Mock 模式交付物，仅用于验证证据链路。',
+      }],
       task_status: 'done',
       task_note: 'Mock 模式产出，仅用于验证协作链路。',
       read_requests: [],
