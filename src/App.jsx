@@ -1055,6 +1055,9 @@ function App() {
   // 端侧多角色开发（gameforge）：当前会话的运行状态 + SSE 连接。
   // 运行在本地 sidecar 里，页面只负责订阅事件并把角色消息追加到消息流。
   const [gameforgeRun, setGameforgeRun] = useState(null) // { runId, status } | null
+  // 多角色开发的阶段提示：{ label, detail }。用于把底部的 "Thinking..." 换成
+  // 「现场侦察 / 规划中 / 等待计划确认 / 执行·角色」等真实阶段，避免用户误以为卡住。
+  const [gameforgeStatus, setGameforgeStatus] = useState(null)
   const gameforgeEsRef = useRef(null)
   // P0-3: 计划确认卡片（任务 + 依赖，可勾选/编辑后执行）。
   const [gameforgePlan, setGameforgePlan] = useState(null)
@@ -2946,27 +2949,42 @@ function App() {
       if (event.type === 'run.started') {
         setGameforgeRoles(Array.isArray(event.roles) ? event.roles : [])
         setGameforgeRoleActivity({})
+        setGameforgeStatus({ label: '现场侦察中', detail: '扫描 TODO/空实现/最近提交，生成候选优化清单' })
+      } else if (event.type === 'phase') {
+        // 阶段广播：计划 / 执行·角色 / 评审 / 决策。底部状态条按真实阶段展示。
+        setGameforgeStatus({ label: `第${event.round}轮 · ${event.label || event.phase}` })
       } else if (event.type === 'recon') {
         const lines = [`现场侦察：${event.summary || ''}`]
         if ((event.candidates || []).length) {
           lines.push((event.candidates || []).slice(0, 8).map(c => `- ${c.id} ${c.title}${c.file ? `（${c.file}${c.line ? `:${c.line}` : ''}）` : ''}`).join('\n'))
         }
         appendGameforgeMessage('系统', lines.filter(Boolean).join('\n'))
+        setGameforgeStatus({
+          label: '现场侦察完成，进入规划',
+          detail: `${(event.candidates || []).length} 个候选问题`,
+        })
       } else if (event.type === 'plan.proposed') {
         // P0-3: 计划先确认再执行；任务与依赖展示在确认卡片里。
         setGameforgePlan(event)
         setGameforgePlanTasks((event.tasks || []).map(t => ({ ...t, include: true })))
         setIsLoading(true)
+        setGameforgeStatus({ label: '等待你确认本轮计划', detail: '在计划卡片中选择开始执行、编辑或跳过' })
+        setGameforgeRoleActivity(prev => ({
+          ...prev,
+          producer: { status: 'running', text: '等待你确认本轮计划', round: event.round },
+        }))
       } else if (event.type === 'plan.approved') {
         setGameforgePlan(null)
         setGameforgePlanTasks([])
         appendGameforgeMessage('系统', `计划已确认（第${event.round}轮）：${event.goal || ''}`)
+        setGameforgeStatus({ label: `第${event.round}轮 · 计划已确认，准备执行`, detail: event.goal || '' })
       } else if (event.type === 'agent') {
         if (event.role && event.role !== 'system') {
           setGameforgeRoleActivity(prev => ({
             ...prev,
             [event.role]: { status: 'running', text: (event.text || '').slice(0, 120), round: event.round },
           }))
+          setGameforgeStatus({ label: `第${event.round}轮 · ${event.roleName || event.role} 处理中` })
         }
         appendGameforgeMessage(event.roleName || event.role || '角色', event.text)
       } else if (event.type === 'task.updated' && event.task) {
@@ -2986,6 +3004,7 @@ function App() {
           setGameforgeRun(null)
           setGameforgePlan(null)
           setGameforgePlanTasks([])
+          setGameforgeStatus(null)
           closeGameforgeStream()
         }
       } else if (event.type === 'run.finished') {
@@ -3012,6 +3031,7 @@ function App() {
         setGameforgeRun(null)
         setGameforgePlan(null)
         setGameforgePlanTasks([])
+        setGameforgeStatus(null)
         closeGameforgeStream()
       }
     }
@@ -3048,6 +3068,7 @@ function App() {
     setIsCancelling(false)
     setGameforgePlan(null)
     setGameforgePlanTasks([])
+    setGameforgeStatus({ label: '正在启动本机编排器', detail: '先做现场侦察，再让制作人出计划' })
     setMessages(prev => [...prev, { id: nextMsgId(), role: 'user', content: text }])
     if (!sessions.find(s => s.id === sessionId)) {
       setSessions(prev => [{
@@ -4856,12 +4877,19 @@ const handleDeleteSession = (id) => {
                                 {running && (
                                   <Space style={{ color: '#888' }} wrap>
                                     <LoadingOutlined spin />
-                                    <Text style={{ color: '#888', fontSize: 13 }}>{chatProgress || 'Thinking...'}</Text>
+                                    <Text style={{ color: '#888', fontSize: 13 }}>
+                                      {gameforgeRun
+                                        ? (gameforgeStatus?.label || '多角色协作运行中')
+                                        : (chatProgress || 'Thinking...')}
+                                    </Text>
+                                    {gameforgeRun && gameforgeStatus?.detail && (
+                                      <Text style={{ color: '#5f594f', fontSize: 12 }}>{gameforgeStatus.detail}</Text>
+                                    )}
                                     {/* [F18-4] 取消入口 (与输入框右侧的停止按钮同一动作) */}
                                     <Button type="link" size="small" danger disabled={isCancelling}
                                       onClick={cancelRunningTask}
                                       style={{ fontSize: 12, padding: '0 4px', height: 20 }}>
-                                      {isCancelling ? '取消中…' : '取消'}
+                                      {isCancelling ? '取消中…' : (gameforgeRun ? '终止运行' : '取消')}
                                     </Button>
                                   </Space>
                                 )}

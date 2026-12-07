@@ -115,14 +115,16 @@ export class GameForgeManager {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
       } catch (err) {
         this.logger.warn?.(`[gameforge] 会话记录创建失败: ${err.message}`);
+        const hint = String(err.message).includes('404')
+          ? '服务端还没有 /api/gameforge 接口，请拉取最新代码并重新打包后端。'
+          : '请确认登录状态与后端连通性。';
         this.publish(entry, {
           type: 'agent',
           round: 0,
           phase: 'plan',
           role: 'system',
           roleName: '系统',
-          text: `会话记录未能写入服务端（${err.message}），刷新后本次会话可能不可见。`
-            + '请确认登录状态，以及服务端已部署包含 /api/gameforge 接口的最新版本。',
+          text: `提示：会话记录未能写入服务端（${err.message}）。本次运行不受影响，只是刷新后这条会话可能不在列表里。${hint}`,
         });
         return;
       }
