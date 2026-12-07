@@ -118,11 +118,22 @@ export const getApiBaseUrl = () => {
 
 export const getWsBaseUrl = () => wsBaseUrlFromHost(getBackendHost());
 
+/**
+ * 本机端侧 agent 地址。
+ *
+ * 多角色开发（gameforge）与本地命令/文件等能力都只能跑在用户自己的机器上，
+ * 因此**不能**用 window.location 推断：页面若由服务器托管（如 :8000），
+ * 按端口推断会把请求发给服务器，变成调用服务器上的 hermes。
+ *
+ * 规则：默认 127.0.0.1:3000（用户本机的 sidecar）；需要端口转发/远程时，
+ * 通过 localStorage.autobot_local_agent 显式指定（例如 http://127.0.0.1:3300）。
+ */
 export const getLocalAgentBaseUrl = () => {
-  // For local agent APIs, always use localhost with the current frontend serving port
-  // This ensures /api/local/* calls go to the local agent (5173 for Vite, 3000 for standalone)
-  const port = window.location.port;
-  return `http://localhost:${port}`;
+  try {
+    const override = localStorage.getItem('autobot_local_agent') || '';
+    if (override.trim()) return override.trim().replace(/\/+$/, '');
+  } catch (e) { /* 隐私模式下忽略 */ }
+  return 'http://127.0.0.1:3000';
 };
 
 // 可观测性: 页面一加载就把「当前到底在跟哪个后端说话」打到控制台,

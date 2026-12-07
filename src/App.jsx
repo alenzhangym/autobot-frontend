@@ -1065,6 +1065,8 @@ function App() {
   // 每次角色调用的「收到提示词 / 角色输出」明细，便于逐角色核对执行情况。
   const [gameforgeCalls, setGameforgeCalls] = useState([])
   const gameforgeEsRef = useRef(null)
+  // 已提示过的「角色 → 会话」，每次运行去重一次。
+  const gameforgeSessionSeenRef = useRef(new Set())
   // P0-3: 计划确认卡片（任务 + 依赖，可勾选/编辑后执行）。
   const [gameforgePlan, setGameforgePlan] = useState(null)
   const [gameforgePlanTasks, setGameforgePlanTasks] = useState([])
@@ -2978,6 +2980,7 @@ function App() {
         setGameforgeRoleActivity({})
         setGameforgeLogs([])
         setGameforgeCalls([])
+        gameforgeSessionSeenRef.current = new Set()
         setGameforgeStatus({ label: '现场侦察中', detail: '扫描 TODO/空实现/最近提交，生成候选优化清单' })
       } else if (event.type === 'phase') {
         // 阶段广播：计划 / 执行·角色 / 评审 / 决策。底部状态条按真实阶段展示。
@@ -3014,6 +3017,17 @@ function App() {
             ? `← 调用失败：${event.error}`
             : `← 返回 ${event.chars || 0} 字符 · ${((event.durationMs || 0) / 1000).toFixed(1)}s`,
         })
+      } else if (event.type === 'hermes.session') {
+        // 角色会话留档：每个角色每次运行只提示一次，避免刷屏。
+        const key = `${event.role}:${event.name}`
+        if (event.name && !gameforgeSessionSeenRef.current.has(key)) {
+          gameforgeSessionSeenRef.current.add(key)
+          pushGameforgeLog({
+            role: event.roleName || event.role || 'hermes',
+            stream: 'meta',
+            text: `会话 ${event.name}${event.id ? ` · ${event.id}` : ''}`,
+          })
+        }
       } else if (event.type === 'hermes.alive') {
         // 不按时间超时：进程还活着就继续等，只把心跳如实显示出来。
         setGameforgeStatus(prev => ({
@@ -3159,6 +3173,7 @@ function App() {
     }
 
     const base = getLocalAgentBaseUrl()
+    pushGameforgeLog({ role: '系统', stream: 'meta', text: `执行端 ${base}（本机 hermes；不会在服务器上执行）` })
     try {
       // 会话记录由端侧在开跑前直接写入服务端（sidecar → 后端），这里不再从浏览器
       // 调 /api/gameforge/sessions —— 该路径在本地会被代理到 sidecar 的启动接口，必然失败。
@@ -3183,7 +3198,10 @@ function App() {
       subscribeGameforgeEvents()
     } catch (e) {
       setMessages(prev => [...prev, {
-        id: nextMsgId(), role: 'error', content: `多角色开发启动失败: ${e.message}`,
+        id: nextMsgId(),
+        role: 'error',
+        content: `多角色开发启动失败: ${e.message}\n本机端侧 agent 未响应（${base}）。多角色开发只调用你本机安装运行的 hermes；`
+          + '请确认本机端侧服务已启动，或在 localStorage 设置 autobot_local_agent 指向正确地址。',
       }])
       setIsLoading(false)
       setGameforgeRun(null)

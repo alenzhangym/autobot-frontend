@@ -48,6 +48,8 @@ export class HermesService {
     this.onStream = null;
     // 进程心跳回调：(secondsAlive) => void。用于把「还在跑」如实展示到端侧。
     this.onHeartbeat = null;
+    // 角色 → 命名会话（name/id）映射，便于留档与恢复时核对。
+    this.sessions = {};
     this.callNo = 0;
     this.mock = new MockHermes();
     // 命令模板没写 {session} 时禁用会话复用（保持旧行为，不报错）。
@@ -199,20 +201,26 @@ export class HermesService {
     }
 
     const continued = await this.executeCli(prompt, promptFile, meta, sessionName);
-    if (continued.code === 0 && continued.text) {
-      this.log(`[${meta?.role || 'role'}] 继续会话 ${sessionName}`);
-      return continued.text;
-    }
+    // 注意：hermes 找不到会话时可能退出码仍是 0，并把错误写到 stdout。
+    // 必须先判断 missing，否则错误文本会被当成模型的回答。
     if (!continued.missing) {
+      if (continued.code === 0 && continued.text) {
+        this.log(`[${meta?.role || 'role'}] 继续会话 ${sessionName}`);
+        this.rememberSession(meta?.role, sessionName);
+        return continued.text;
+      }
       throw new HermesError(`Hermes CLI 退出码 ${continued.code}: ${continued.tail}`);
     }
 
     // 会话尚不存在：先跑一次全新会话，再重命名，供后续轮次继续。
+    this.log(`[${meta?.role || 'role'}] 本机没有会话 ${sessionName}，本次新建后命名`);
     const created = await this.executeCli(prompt, promptFile, meta, '');
     if (created.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${created.code}: ${created.tail}`);
     if (!created.text) throw new HermesError('Hermes CLI 未返回 stdout');
-    if (this.renameLatestSession(sessionName)) {
-      this.log(`[${meta?.role || 'role'}] 已建立持久会话 ${sessionName}`);
+    const sessionId = this.renameLatestSession(sessionName);
+    if (sessionId) {
+      this.rememberSession(meta?.role, sessionName, sessionId);
+      this.log(`[${meta?.role || 'role'}] 已建立持久会话 ${sessionName}（${sessionId}）`);
     } else {
       this.log(`[${meta?.role || 'role'}] 会话命名失败，本轮结果不受影响，下一轮会重新建立会话`);
     }
@@ -231,24 +239,55 @@ export class HermesService {
   renameLatestSession(name) {
     const tokens = splitCommand(String(this.config.command || ''));
     const bin = tokens[0];
-    if (!bin) return false;
+    if (!bin) return '';
+    const workspace = path.basename(this.projectDir);
+    // 不同 hermes 版本支持的参数不同：新版支持 --workspace/--all，旧版只有 --limit。
+    // 依次尝试，直到能解析出会话 ID。
+    const attempts = [
+      ['sessions', 'list', '--workspace', this.projectDir, '--limit', '10'],
+      ['sessions', 'list', '--all', '--workspace', this.projectDir, '--limit', '10'],
+      ['sessions', 'list', '--limit', '20'],
+    ];
+    let id = '';
+    for (const args of attempts) {
+      try {
+        const listed = execFileSync(bin, args, { encoding: 'utf-8', timeout: 30000, windowsHide: true });
+        id = parseLatestSessionId(listed, workspace);
+        if (id) break;
+      } catch { /* 该版本不支持这组参数，换下一组 */ }
+    }
+    if (!id) {
+      this.log('未能从 hermes sessions 列表解析出会话 ID，本轮跳过命名');
+      return '';
+    }
     try {
-      const listed = execFileSync(bin, [
-        'sessions', 'list', '--all', '--workspace', this.projectDir, '--limit', '5',
-      ], { encoding: 'utf-8', timeout: 30000, windowsHide: true });
-      const id = parseLatestSessionId(listed);
-      if (!id) {
-        this.log('未能从 hermes sessions 列表解析出会话 ID，本轮跳过命名');
-        return false;
-      }
       execFileSync(bin, ['sessions', 'rename', id, name], {
         encoding: 'utf-8', timeout: 30000, windowsHide: true,
       });
-      return true;
+      return id;
     } catch (err) {
       this.log(`会话重命名失败：${err.message}`);
-      return false;
+      return '';
     }
+  }
+
+  /** 记录角色 → 会话（名称/ID），供 run 目录留档与页面展示。 */
+  rememberSession(role, name, id = '') {
+    if (!role || !name) return;
+    const prev = this.sessions[role] || {};
+    this.sessions[role] = {
+      name,
+      id: id || prev.id || '',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  sessionInfo(role) {
+    return this.sessions[role] || null;
+  }
+
+  sessionMap() {
+    return { ...this.sessions };
   }
 
   buildCliArgs(prompt, promptFile, meta, sessionName) {
@@ -301,17 +340,25 @@ export class HermesService {
   }
 }
 
-/** 从 `hermes sessions list` 表格里取最近一条会话 ID（分隔线后的首个数据行末列）。 */
-function parseLatestSessionId(output) {
+/** 从 `hermes sessions list` 表格里取会话 ID：优先匹配当前工作区，否则取最近一条。 */
+export function parseLatestSessionId(output, workspace = '') {
   const lines = String(output || '').split(/\r?\n/).map((line) => line.trim());
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!lines[i].startsWith('\u2500')) continue;
-    const row = lines[i + 1];
-    if (!row) return null;
-    const token = row.split(/\s+/).pop();
-    return token && token.length > 8 ? token : null;
+  const rows = [];
+  for (const line of lines) {
+    if (!line || line.startsWith('\u2500')) continue;
+    if (/^Title\s+(Workspace|Preview)/i.test(line)) continue;
+    const token = line.split(/\s+/).pop();
+    // 兼容两种 ID：新版 local-<hex>，旧版 20260527_161708_a52aa4。
+    if (token && /^[A-Za-z0-9_-]{12,}$/.test(token)) {
+      rows.push({ line, id: token });
+    }
   }
-  return null;
+  if (!rows.length) return null;
+  if (workspace) {
+    const match = rows.find((row) => row.line.includes(workspace));
+    if (match) return match.id;
+  }
+  return rows[0].id;
 }
 
 /** 判断本机能否解析到该可执行文件（绝对路径直接看文件是否存在）。 */

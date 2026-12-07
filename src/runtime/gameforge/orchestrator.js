@@ -1350,6 +1350,8 @@ export class Orchestrator extends EventEmitter {
       planSource: this.planSource || '',
       plannerMode: this.config.plannerMode,
       hermesSessionMode: this.hermes.sessionEnabled ? 'role' : 'none',
+      // 角色 → 命名会话（name/id）留档：恢复运行时可核对是否沿用了同一会话。
+      sessions: this.hermes.sessionMap(),
       budget: {
         maxTasksPerRound: this.config.maxTasksPerRound,
         maxRoleCallsPerRound: this.config.maxRoleCallsPerRound,
@@ -1443,6 +1445,19 @@ export class Orchestrator extends EventEmitter {
       outputTruncated: output.length > 16000,
     });
     this.llmCalls += 1;
+    // 记录角色当前使用的命名会话（name/id），落盘到 run 目录并广播，便于恢复时核对。
+    const sessionInfo = role ? this.hermes.sessionInfo(role.id) : null;
+    if (sessionInfo) {
+      try { this.store.writeJson('sessions.json', this.hermes.sessionMap()); } catch { /* 留档失败不影响主流程 */ }
+      this.emitEvent({
+        type: 'hermes.session',
+        round,
+        role: role.id,
+        roleName: role.name,
+        name: sessionInfo.name,
+        id: sessionInfo.id || '',
+      });
+    }
     if (!result.error) return { ok: true, text: result.text, error: '' };
     this.llmErrors += 1;
     return { ok: false, text: '', error: result.error };
