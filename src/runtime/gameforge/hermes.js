@@ -19,13 +19,13 @@ export class HermesError extends Error {}
 
 export const DEFAULT_HERMES_CONFIG = {
   mode: 'cli',
-  // 本机 hermes 可执行命令：One-shot 模式（-z）只回最终回答，适合每个角色一次调用。
-  // 如本机形态不同，可用 AUTOBOT_HERMES_COMMAND 覆盖，支持 {project} {role} {round}
-  // {prompt} {prompt_file} {session} 占位符；未引用 {prompt} 时提示词作为最后一个参数追加。
-  command: 'hermes --in {project} {session} -z',
-  // 会话复用：role=每个角色一个命名会话（--continue），none=每次全新会话。
-  // 命名会话按「项目目录 + 角色」确定，因此同一项目的多次运行会接着上次的上下文继续，
-  // hermes 自身会记住历史；首次调用会自动创建会话并重命名。
+  // 本机 hermes 可执行命令：一次调用只回最终回答（-Q），提示词走 --query-file，
+  // 避免超长提示词塞进命令行。如本机形态不同，可用 AUTOBOT_HERMES_COMMAND 覆盖，
+  // 支持 {project} {role} {round} {prompt} {prompt_file} {session} 占位符。
+  command: 'hermes chat --in {project} {session} --query-file {prompt_file} -Q',
+  // 会话复用：role=每个角色一个命名会话，none=每次全新会话。
+  // 命名会话按「项目目录 + 角色」确定，`-c <名称> --create-if-missing` 命中即续聊、
+  // 未命中就按该标题新建，因此同一项目的多次运行会接着上次的上下文继续。
   sessionMode: 'role',
   // 可选：本机 hermes 以服务形态运行时填地址（不填 model，仍由 hermes 决定）
   apiUrl: '',
@@ -180,95 +180,43 @@ export class HermesService {
   }
 
   /**
-   * 每个角色一次 hermes 调用：不经 shell 直接以参数数组执行（提示词不拼进命令行字符串，
-   * 免去引号/换行转义问题）。模板里可用 {project} {role} {round} {prompt} {prompt_file}
-   * {session}；未显式引用 {prompt} 时，提示词作为最后一个参数追加。
+   * 每个角色一次 hermes 调用：不经 shell 直接以参数数组执行（提示词走临时文件，
+   * 免去引号/换行转义与命令行长度问题）。
    *
-   * 会话复用：带 {session} 时先尝试 `-c <name>` 继续该角色的会话；本机还没有这个
-   * 命名会话（首次运行）时，退回一次全新调用，随后把刚创建的会话重命名，
-   * 之后同一「项目 + 角色」的每次调用都会接着历史继续。
+   * 会话复用：`hermes chat -c <名称> --create-if-missing` 是 hermes 给程序调用方准备的
+   * 「发到这个命名会话，没有就按这个名字新建」语义。会话按标题存在 hermes 自己的会话库里，
+   * 跨进程、跨运行都能找回，不需要我们先列会话列表再判断是否存在。
    */
   async completeCli(system, user, meta, sessionName = '') {
     const prompt = `${system}\n\n${user}`;
-    const promptFile = path.join(this.store.callsDir, `prompt-${Date.now()}.txt`);
+    const promptFile = path.join(
+      this.store.callsDir,
+      `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`,
+    );
     fs.writeFileSync(promptFile, prompt, 'utf-8');
 
-    if (!sessionName) {
-      const fresh = await this.executeCli(prompt, promptFile, meta, '');
-      if (fresh.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${fresh.code}: ${fresh.tail}`);
-      if (!fresh.text) throw new HermesError('Hermes CLI 未返回 stdout');
-      return fresh.text;
+    let result = await this.executeCli(prompt, promptFile, meta, sessionName);
+    // 旧版 hermes 顶层没有 --create-if-missing：命名会话不存在时它会报错退出（退出码非 0）。
+    // 这时退回一次不带会话名的调用，保证本轮有结果，不影响下一次继续建立会话。
+    if (result.missing) {
+      this.log(`[${meta?.role || 'role'}] 当前 hermes 不支持会话自动创建，本轮改为全新调用`);
+      result = await this.executeCli(prompt, promptFile, meta, '');
     }
-
-    const continued = await this.executeCli(prompt, promptFile, meta, sessionName);
-    // 注意：hermes 找不到会话时可能退出码仍是 0，并把错误写到 stdout。
-    // 必须先判断 missing，否则错误文本会被当成模型的回答。
-    if (!continued.missing) {
-      if (continued.code === 0 && continued.text) {
-        this.log(`[${meta?.role || 'role'}] 继续会话 ${sessionName}`);
-        this.rememberSession(meta?.role, sessionName);
-        return continued.text;
-      }
-      throw new HermesError(`Hermes CLI 退出码 ${continued.code}: ${continued.tail}`);
+    if (result.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${result.code}: ${result.tail}`);
+    if (!result.text) throw new HermesError(`Hermes CLI 未返回 stdout${result.tail ? `: ${result.tail}` : ''}`);
+    if (sessionName) {
+      this.rememberSession(meta?.role, sessionName, result.sessionId);
+      this.log(`[${meta?.role || 'role'}] 继续会话 ${sessionName}${result.sessionId ? `（${result.sessionId}）` : ''}`);
     }
-
-    // 会话尚不存在：先跑一次全新会话，再重命名，供后续轮次继续。
-    this.log(`[${meta?.role || 'role'}] 本机没有会话 ${sessionName}，本次新建后命名`);
-    const created = await this.executeCli(prompt, promptFile, meta, '');
-    if (created.code !== 0) throw new HermesError(`Hermes CLI 退出码 ${created.code}: ${created.tail}`);
-    if (!created.text) throw new HermesError('Hermes CLI 未返回 stdout');
-    const sessionId = this.renameLatestSession(sessionName);
-    if (sessionId) {
-      this.rememberSession(meta?.role, sessionName, sessionId);
-      this.log(`[${meta?.role || 'role'}] 已建立持久会话 ${sessionName}（${sessionId}）`);
-    } else {
-      this.log(`[${meta?.role || 'role'}] 会话命名失败，本轮结果不受影响，下一轮会重新建立会话`);
-    }
-    return created.text;
+    return result.text;
   }
 
-  /** 会话名：按「项目目录 + 角色」确定，同一项目的多次运行会继续同一个会话。 */
+  /** 会话名：角色 + 项目哈希，控制在 hermes 会话列表标题的展示宽度内（约 27 字符），
+   * 这样 `-c <名称>` 能精确命中；同一项目同一角色跨运行继续同一个会话。 */
   sessionName(role) {
-    const tag = crypto.createHash('sha1').update(this.projectDir).digest('hex').slice(0, 8);
-    const base = path.basename(this.projectDir).replace(/[^0-9A-Za-z\u4e00-\u9fa5._-]+/g, '-').slice(0, 24) || 'proj';
-    const roleId = String(role || 'role').replace(/[^0-9A-Za-z._-]+/g, '-').slice(0, 24) || 'role';
-    return `gf-${base}-${tag}-${roleId}`;
-  }
-
-  /** 把 hermes 最近创建的会话重命名为角色会话名。 */
-  renameLatestSession(name) {
-    const tokens = splitCommand(String(this.config.command || ''));
-    const bin = tokens[0];
-    if (!bin) return '';
-    const workspace = path.basename(this.projectDir);
-    // 不同 hermes 版本支持的参数不同：新版支持 --workspace/--all，旧版只有 --limit。
-    // 依次尝试，直到能解析出会话 ID。
-    const attempts = [
-      ['sessions', 'list', '--workspace', this.projectDir, '--limit', '10'],
-      ['sessions', 'list', '--all', '--workspace', this.projectDir, '--limit', '10'],
-      ['sessions', 'list', '--limit', '20'],
-    ];
-    let id = '';
-    for (const args of attempts) {
-      try {
-        const listed = execFileSync(bin, args, { encoding: 'utf-8', timeout: 30000, windowsHide: true });
-        id = parseLatestSessionId(listed, workspace);
-        if (id) break;
-      } catch { /* 该版本不支持这组参数，换下一组 */ }
-    }
-    if (!id) {
-      this.log('未能从 hermes sessions 列表解析出会话 ID，本轮跳过命名');
-      return '';
-    }
-    try {
-      execFileSync(bin, ['sessions', 'rename', id, name], {
-        encoding: 'utf-8', timeout: 30000, windowsHide: true,
-      });
-      return id;
-    } catch (err) {
-      this.log(`会话重命名失败：${err.message}`);
-      return '';
-    }
+    const tag = crypto.createHash('sha1').update(this.projectDir).digest('hex').slice(0, 6);
+    const roleId = String(role || 'role').replace(/[^0-9A-Za-z._-]+/g, '-').slice(0, 14) || 'role';
+    return `gf-${roleId}-${tag}`;
   }
 
   /** 记录角色 → 会话（名称/ID），供 run 目录留档与页面展示。 */
@@ -299,8 +247,12 @@ export class HermesService {
     const args = [];
     for (const arg of rest) {
       if (arg === '{session}') {
-        // 单独占位时展开成多个参数，避免把 "-c name" 当一个参数传进去
-        if (sessionName) args.push('-c', sessionName);
+        // 单独占位时展开成多个参数，避免把 "-c name" 当一个参数传进去。
+        // `hermes chat` 支持 --create-if-missing：命中标题就续聊，未命中就按该标题新建。
+        if (sessionName) {
+          args.push('-c', sessionName);
+          if (rest.includes('chat')) args.push('--create-if-missing');
+        }
         continue;
       }
       const value = arg
@@ -329,8 +281,10 @@ export class HermesService {
     const stderr = (result.stderr || '').trim();
     return {
       code: result.code,
-      text: stdout ? unwrapResponse(stdout) : '',
+      text: stdout ? unwrapResponse(cleanCliOutput(stdout)) : '',
       missing: /No session found matching/i.test(`${stderr}\n${stdout}`),
+      // hermes 在 stderr 末尾打印 `session_id: local-...`，留档后便于核对角色会话。
+      sessionId: (/(?:^|\n)session_id:\s*(\S+)/.exec(stderr) || [])[1] || '',
       tail: (stderr || stdout).slice(-1200),
     };
   }
@@ -340,25 +294,13 @@ export class HermesService {
   }
 }
 
-/** 从 `hermes sessions list` 表格里取会话 ID：优先匹配当前工作区，否则取最近一条。 */
-export function parseLatestSessionId(output, workspace = '') {
-  const lines = String(output || '').split(/\r?\n/).map((line) => line.trim());
-  const rows = [];
-  for (const line of lines) {
-    if (!line || line.startsWith('\u2500')) continue;
-    if (/^Title\s+(Workspace|Preview)/i.test(line)) continue;
-    const token = line.split(/\s+/).pop();
-    // 兼容两种 ID：新版 local-<hex>，旧版 20260527_161708_a52aa4。
-    if (token && /^[A-Za-z0-9_-]{12,}$/.test(token)) {
-      rows.push({ line, id: token });
-    }
-  }
-  if (!rows.length) return null;
-  if (workspace) {
-    const match = rows.find((row) => row.line.includes(workspace));
-    if (match) return match.id;
-  }
-  return rows[0].id;
+/** 去掉 hermes 命令行附带的噪音行（配置告警、session_id 行），只留模型回答正文。 */
+function cleanCliOutput(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .filter((line) => !/^Warning:\s/.test(line) && !/^session_id:\s/.test(line))
+    .join('\n')
+    .trim();
 }
 
 /** 判断本机能否解析到该可执行文件（绝对路径直接看文件是否存在）。 */
@@ -443,6 +385,10 @@ function createLineEmitter(onStream) {
   const emit = (stream, text) => {
     if (!onStream) return;
     const line = text.replace(/\r$/, '');
+    // 会话不存在的报错属于内部探测信息，已经由编排器提示，不再刷到实时输出里。
+    if (/No session found matching/i.test(line)) return;
+    // hermes 的命令行噪音（配置告警、session_id 行）不进角色实时输出。
+    if (/^(Warning:\s|session_id:\s)/.test(line)) return;
     if (line.trim()) onStream(stream, line.slice(0, 500));
   };
   const flush = (stream, final) => {

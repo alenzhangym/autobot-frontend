@@ -2597,7 +2597,8 @@ function gameForgeHermesConfig(body) {
   return {
     mode,
     // 每个角色一次 hermes 调用；{session} 让同一角色沿用命名会话，进程退出但上下文保留。
-    command: override.command || process.env.AUTOBOT_HERMES_COMMAND || 'hermes --in {project} {session} -z',
+    command: override.command || process.env.AUTOBOT_HERMES_COMMAND
+      || 'hermes chat --in {project} {session} --query-file {prompt_file} -Q',
     apiUrl: override.apiUrl || process.env.AUTOBOT_HERMES_API_URL || '',
     apiKey: override.apiKey || process.env.AUTOBOT_HERMES_API_KEY || '',
     // 0 = 不按时间超时，只看 hermes 进程是否存活；需要墙钟兜底时显式设置。
