@@ -3002,11 +3002,16 @@ function App() {
     const base = getLocalAgentBaseUrl()
     try {
       // 先在后端建/更新会话记录，之后每条角色消息回传才有归属。
-      await api.post('/gameforge/sessions', {
-        id: sessionId,
-        title: text.slice(0, 40) || '多角色开发',
-        workspaceDir,
-      })
+      // 后端不可用时不阻断端侧编排：运行照常，只是本轮消息不落库。
+      try {
+        await api.post('/gameforge/sessions', {
+          id: sessionId,
+          title: text.slice(0, 40) || '多角色开发',
+          workspaceDir,
+        })
+      } catch (e) {
+        console.warn('[gameforge] 会话记录创建失败，本轮消息将只在端侧保留:', e.message)
+      }
       const res = await fetch(`${base}/api/gameforge/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

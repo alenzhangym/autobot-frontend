@@ -110,6 +110,12 @@ export default defineConfig(({ mode }) => {
             }
           }
         },
+        // 多角色开发（gameforge）的启动/SSE/停止端点都在本机 sidecar，
+        // 必须排在 '/api' 之前，否则会被代理到后端 8000 而拿不到端侧编排。
+        '/api/gameforge': {
+          target: localAgentTarget,
+          changeOrigin: true
+        },
         // /api/* 代理到后端 (2026-07-25 新增)
         // 注意: /api/local 必须在 /api 之前, 否则会被 /api 先匹配.
         // 不用 changeOrigin — 后端是 HTTP, 不需要修改 Host header,
@@ -133,6 +139,10 @@ export default defineConfig(({ mode }) => {
               return req.url
             }
           }
+        },
+        '/api/gameforge': {
+          target: localAgentTarget,
+          changeOrigin: true
         },
         '/api': {
           target: backendTarget,
