@@ -22,6 +22,17 @@ import { runRecon, renderReconBrief } from './recon.js';
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
 
+/** 各阶段 JSON 契约的关键字段：解析时按这些字段挑对象，缺字段视为解析失败。 */
+const PLAN_KEYS = ['goal', 'tasks'];
+const ROLE_KEYS = ['summary', 'artifacts', 'evidence', 'task_status', 'messages'];
+const REVIEW_KEYS = ['verdicts', 'summary'];
+const DECIDE_KEYS = ['continue', 'summary', 'carry_over'];
+
+/** 任务标题归一化：去空白/标点/大小写差异，用于跨轮去重。 */
+function normalizeTitle(title) {
+  return String(title || '').toLowerCase().replace(/[\s\u3000]+/g, '').replace(/[：:，,。.、；;（）()【】\[\]"'“”‘’]/g, '');
+}
+
 export class Orchestrator extends EventEmitter {
   constructor(config) {
     super();
@@ -175,7 +186,7 @@ export class Orchestrator extends EventEmitter {
     this.projectBrief = this.workspace.brief(this.profile);
     this.store.writeJson('project.json', this.profile);
     this.blackboard.add('fact', '项目技术栈', (this.profile.stacks || []).join('、') || '未识别', 'system', 0);
-    this.blackboard.add('constraint', '源码写保护', '只读项目源码，所有产出写入 run 目录', 'system', 0);
+    this.blackboard.add('constraint', '源码可改', '允许直接修改项目源码；每处改动必须附构建/测试/命令证据，说明性产物写入 run 目录', 'system', 0);
 
     this.emitEvent({
       type: 'run.started',
@@ -267,6 +278,29 @@ export class Orchestrator extends EventEmitter {
         this.roundCtx.phase = 'execute';
         await this.runSchedule(round);
 
+        // 墙钟预算在执行阶段就用完：不再为评审/决策额外花一次调用，直接把断点写进 backlog。
+        if (this.wallExceeded() && !this.stopRequested) {
+          const openTasks = [...this.tasks.values()].filter(isOpen);
+          this.status = 'budget';
+          this.stopReason = `运行超出墙钟预算（${this.config.wallBudgetSec}s），本轮已完成部分已落盘，未闭合任务写入 backlog`;
+          this.roundCtx.caveats.push(
+            `预算用尽，跳过第${round}轮评审与决策；未闭合 ${openTasks.length} 个任务：`
+            + (openTasks.map((t) => `${t.id}「${t.title}」`).join('、') || '无'),
+          );
+          this.finalizeRound(
+            round,
+            plan,
+            { summary: '预算用尽，未进入评审', verdicts: [] },
+            {
+              summary: '预算用尽，未闭合任务保留在 backlog，下次运行可直接续跑。',
+              continue: true,
+              next_focus: '按 backlog 续跑未闭合任务',
+              carry_over: [],
+            },
+          );
+          break;
+        }
+
         this.roundCtx.phase = 'review';
         this.emitEvent({ type: 'phase', round, phase: 'review', label: '评审' });
         const review = await this.runReview(round);
@@ -354,7 +388,8 @@ export class Orchestrator extends EventEmitter {
         recon_candidates: (this.recon?.candidates || []).slice(0, 40),
       }, producer);
 
-      obj = result.ok ? prompts.parseJsonLoose(result.text) : null;
+      obj = result.ok ? prompts.parseJsonLoose(result.text, PLAN_KEYS) : null;
+      if (obj && !prompts.hasContractField(obj, PLAN_KEYS)) obj = null;
       if (!obj) {
         if (result.ok) this.parseFailures += 1;
         this.roundCtx.caveats.push('计划输出无法解析，使用确定性兜底计划');
@@ -476,8 +511,36 @@ export class Orchestrator extends EventEmitter {
       }
     }
 
+    // 去重：同角色同标题的任务只保留一份。上一轮 carry_over 生成的 T{n}-C* 与
+    // 本轮计划里的同标题任务曾同时存在，导致角色把同一件事重复做一遍。
+    const existing = new Map();
+    for (const task of this.tasks.values()) {
+      if (isOpen(task)) existing.set(`${task.owner}::${normalizeTitle(task.title)}`, task);
+    }
+    const deduped = [];
+    const seenKeys = new Set();
+    for (const item of selected) {
+      const key = `${item.owner}::${normalizeTitle(item.title)}`;
+      if (seenKeys.has(key)) {
+        this.roundCtx.caveats.push(`计划内重复任务已合并：${item.title}`);
+        continue;
+      }
+      seenKeys.add(key);
+      const prev = existing.get(key);
+      if (prev) {
+        this.roundCtx.caveats.push(`与未闭合任务 ${prev.id} 重复，沿用原任务：${item.title}`);
+        continue;
+      }
+      deduped.push(item);
+    }
+    selected = deduped;
+
     // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
+    // 已有未闭合任务的角色视为已覆盖，不再补一条重复任务。
     const covered = new Set(selected.map((t) => t.owner));
+    for (const task of this.tasks.values()) {
+      if (isOpen(task)) covered.add(task.owner);
+    }
     const filled = [];
     for (const roleId of this.pack.executionOrder) {
       if (covered.has(roleId)) continue;
@@ -691,44 +754,52 @@ export class Orchestrator extends EventEmitter {
   /**
    * P0-2：按依赖图调度执行。
    *
-   * 只有依赖全部 done 的任务才可执行；每轮每个任务最多尝试一次，
-   * 一轮内多次扫描以便前置任务完成后立刻放行下游任务。
+   * 就绪即执行：每轮挑「依赖已满足」的任务立刻跑，而不是按角色顺序整轮扫描 ——
+   * 后者会让下游任务排在一堆无关角色的长调用后面白等。每轮每个任务最多尝试一次。
    */
   async runSchedule(round) {
     const handledQuestions = new Set();
-    for (let pass = 0; pass < 12; pass += 1) {
+    for (let guard = 0; guard < 200; guard += 1) {
       if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
       this.markDependencyBlocked(round);
       const allTasks = [...this.tasks.values()];
       const open = allTasks.filter((t) => isOpen(t) && t.roundCreated <= round);
       if (open.length === 0 && this.bus.pendingQuestions().length === 0) break;
       // 依赖解析必须在全量任务上做：已完成的前置任务不在 open 里。
-      const ready = readyTasks(allTasks).filter((t) => isOpen(t) && t.roundCreated <= round);
-      let progressed = false;
-      for (const roleId of this.pack.executionOrder) {
-        if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
-        const inbox = this.bus.collect(roleId);
-        const questions = inbox.filter((m) => m.type === 'question' && !handledQuestions.has(m.id));
-        const task = ready.find(
-          (t) => t.owner === roleId && !this.roundCtx.attempted.has(t.id) && t.status !== 'blocked',
-        ) || null;
-        if (!task && questions.length === 0) continue;
-        if (task) this.roundCtx.attempted.add(task.id);
-        for (const q of questions) handledQuestions.add(q.id);
-        const role = this.pack.roles[roleId];
-        if (!this.roundCtx.announced.has(roleId)) {
-          this.roundCtx.announced.add(roleId);
-          this.emitEvent({ type: 'phase', round, phase: 'execute', label: `执行 · ${role.name}` });
-          this.emitEvent({
-            type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
-            text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
-          });
-        }
-        this.roundCtx.phase = 'execute';
-        await this.runRoleTurn(round, roleId, task, inbox);
-        progressed = true;
+      const ready = readyTasks(allTasks)
+        .filter((t) => isOpen(t) && t.roundCreated <= round
+          && !this.roundCtx.attempted.has(t.id) && t.status !== 'blocked')
+        .sort((a, b) => (
+          (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9)
+          || a.roundCreated - b.roundCreated
+          || String(a.id).localeCompare(String(b.id))
+        ));
+      const task = ready[0] || null;
+      let roleId = task ? task.owner : '';
+      if (!task) {
+        // 没有就绪任务时才处理提问：只跑一条最早的未答问题，避免空转吃预算。
+        const question = this.bus.pendingQuestions().find((q) => !handledQuestions.has(q.id));
+        if (!question) break;
+        roleId = (question.recipients || []).find((r) => this.pack.roles[r]) || '';
+        if (!roleId) break;
+        handledQuestions.add(question.id);
       }
-      if (!progressed) break;
+      if (task) this.roundCtx.attempted.add(task.id);
+      const inbox = this.bus.collect(roleId);
+      for (const message of inbox) {
+        if (message.type === 'question') handledQuestions.add(message.id);
+      }
+      const role = this.pack.roles[roleId];
+      if (!this.roundCtx.announced.has(roleId)) {
+        this.roundCtx.announced.add(roleId);
+        this.emitEvent({ type: 'phase', round, phase: 'execute', label: `执行 · ${role.name}` });
+        this.emitEvent({
+          type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
+          text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
+        });
+      }
+      this.roundCtx.phase = 'execute';
+      await this.runRoleTurn(round, roleId, task, inbox);
     }
 
     this.markDependencyBlocked(round);
@@ -849,7 +920,9 @@ export class Orchestrator extends EventEmitter {
       });
       return;
     }
-    const obj = prompts.parseJsonLoose(result.text);
+    let parsedRole = prompts.parseJsonLoose(result.text, ROLE_KEYS);
+    if (!prompts.hasContractField(parsedRole, ROLE_KEYS)) parsedRole = null;
+    const obj = parsedRole;
     if (!obj) {
       this.parseFailures += 1;
       const rel = this.store.writeArtifact(
@@ -858,7 +931,7 @@ export class Orchestrator extends EventEmitter {
       this.registerArtifact(rel, roleId, task, result.text);
       if (task) {
         task.status = 'partial';
-        appendNote(task, '输出不是合法 JSON，已保存原文供人工复核');
+        appendNote(task, '输出里没有可识别的契约 JSON（可能被工具预览/截断破坏），已保存原文供人工复核');
         this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
       }
       this.roundCtx.caveats.push(`${roleId} 输出无法解析，已保存原文`);
@@ -882,8 +955,8 @@ export class Orchestrator extends EventEmitter {
         });
         const result2 = await this.callLlm(round, 'role', `${roleId}-read`, system, user2, { ...meta, readFiles: Object.keys(files) }, role);
         if (result2.ok) {
-          const obj2 = prompts.parseJsonLoose(result2.text);
-          if (obj2) output = prompts.normalizeRoleOutput(obj2);
+          const obj2 = prompts.parseJsonLoose(result2.text, ROLE_KEYS);
+          if (prompts.hasContractField(obj2, ROLE_KEYS)) output = prompts.normalizeRoleOutput(obj2);
         } else {
           this.roundCtx.caveats.push(`${roleId} 读取文件后的二次调用失败，沿用首次输出：${result2.error.slice(0, 160)}`);
         }
@@ -1052,11 +1125,11 @@ export class Orchestrator extends EventEmitter {
         phase: 'review', round, role: reviewerId, temperature: reviewer.temperature,
         tasks: candidates.map(taskToDict), profile: this.profileMeta(),
       }, reviewer);
-      const obj = result.ok ? prompts.parseJsonLoose(result.text) : null;
-      if (!obj) {
+      const obj = result.ok ? prompts.parseJsonLoose(result.text, REVIEW_KEYS) : null;
+      if (!prompts.hasContractField(obj, REVIEW_KEYS)) {
         fallback = true;
         this.reviewFallbacks += 1;
-        this.roundCtx.caveats.push(`评审输出不可解析，任务保持未闭合：${result.error.slice(0, 160)}`);
+        this.roundCtx.caveats.push(`评审输出不可解析，任务保持未闭合：${(result.error || '').slice(0, 160)}`);
         for (const task of candidates) {
           allVerdicts.push({ task_id: task.id, status: 'partial', reason: '评审未返回可解析结论', defects: ['缺少有效评审证据'] });
         }
@@ -1148,9 +1221,9 @@ export class Orchestrator extends EventEmitter {
       phase: 'decide', round, role: decider.id, temperature: decider.temperature,
       open_tasks: openTasks.map(taskToDict), tasks: allTasks.map(taskToDict), profile: this.profileMeta(),
     }, decider);
-    const obj = result.ok ? prompts.parseJsonLoose(result.text) : null;
+    const obj = result.ok ? prompts.parseJsonLoose(result.text, DECIDE_KEYS) : null;
     let decision;
-    if (!obj) {
+    if (!prompts.hasContractField(obj, DECIDE_KEYS)) {
       if (result.ok) this.parseFailures += 1;
       this.roundCtx.caveats.push('决策输出无法解析，按剩余任务自动判断续轮');
       decision = {

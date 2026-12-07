@@ -39,6 +39,7 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 }
 要求：
 - artifacts 必须是可直接落盘的文本（Markdown / JSON / diff 文本）。
+- 允许直接修改项目源码：改动要最小可验证，并在 evidence 里给出改动后的文件+行号，或构建/测试/运行命令的真实输出。
 - 声称 task_status=done 时必须至少给出一条可核对证据；没有证据只能给 partial。
 - file 证据的路径必须真实存在于项目内，行号必须能核对；不得编造路径、命令或输出。
 - artifact 证据必须是本次 artifacts 中真实产出的文件。
@@ -83,7 +84,7 @@ ${roster}
 
 # 硬性协作规则
 1. 只依据给定事实与证据推进；不要编造不存在的文件、接口、数值或测试结果。
-2. 你不能直接修改项目源码，只能产出设计、规范、评审、补丁建议与结论。
+2. 你可以直接修改项目源码；每处改动都要附可核对证据（改动后的文件+行号，或构建/测试命令输出），说明性产物可写到 run 目录。
 3. 需要其他角色输入时，在 messages 中发 question，并设置 requiresReply=true。
 4. 回答别人的问题时使用 answer，thread 填原问题的 thread（没有则填原问题 id）。
 5. 输出必须是单个 JSON 对象；不要输出 JSON 之外的寒暄或解释。
@@ -183,52 +184,91 @@ ${blackboard}
 ${DECIDE_CONTRACT}`;
 }
 
-/** 从模型输出中尽量提取第一个合法 JSON 对象。 */
-export function parseJsonLoose(text) {
+/**
+ * 从模型输出中提取最符合契约的 JSON 对象。
+ *
+ * hermes 的工具预览（彩色 diff）会混进 stdout，直接取「第一个能解析的对象」会拿到
+ * 源码片段里的 `{}`，把整轮成果吞掉。这里先剥掉 ANSI，再按契约字段挑对象，
+ * 同分取更靠后的一个（模型通常把最终 JSON 放在最后）。
+ */
+export function parseJsonLoose(text, preferKeys = []) {
   if (!text || typeof text !== 'string') return null;
-  const candidates = [];
+  const clean = stripAnsi(text);
+  const groups = [];
   const fenced = /```(?:json)?\s*([\s\S]*?)```/gi;
-  let match = fenced.exec(text);
+  let match = fenced.exec(clean);
   while (match) {
-    candidates.push(match[1]);
-    match = fenced.exec(text);
+    groups.push(match[1]);
+    match = fenced.exec(clean);
   }
-  candidates.push(text);
-  for (const candidate of candidates) {
-    const obj = firstJsonObject(candidate);
-    if (obj) return obj;
+  groups.push(clean);
+  const objects = groups.flatMap((group) => collectJsonObjects(group));
+  if (!objects.length) return null;
+  const wanted = preferKeys.map((key) => String(key || '').toLowerCase()).filter(Boolean);
+  let best = objects[objects.length - 1];
+  let bestScore = -1;
+  for (const obj of objects) {
+    const score = wanted.filter((key) => Object.prototype.hasOwnProperty.call(obj, key)).length;
+    if (score >= bestScore) {
+      best = obj;
+      bestScore = score;
+    }
   }
-  return null;
+  return best;
 }
 
-function firstJsonObject(text) {
+/** 对象是否带契约字段：一个都没有，说明解析到的是源码/报文片段，不能当回答用。 */
+export function hasContractField(obj, keys = []) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  if (!keys.length) return Object.keys(obj).length > 0;
+  return keys.some((key) => Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+/** 去掉终端控制序列（着色、光标指令）。 */
+export function stripAnsi(text) {
+  return String(text || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+/** 收集文本中的 JSON 对象；命中后跳过其内部，避免重复解析与二次扫描。 */
+function collectJsonObjects(text) {
+  const objects = [];
   let index = text.indexOf('{');
   while (index !== -1) {
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let pos = index; pos < text.length; pos += 1) {
-      const ch = text[pos];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') inString = true;
-      else if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          try {
-            const obj = JSON.parse(text.slice(index, pos + 1));
-            if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
-          } catch { /* 继续找下一个起点 */ }
-          break;
-        }
-      }
+    const found = jsonObjectAt(text, index);
+    if (found) {
+      objects.push(found.obj);
+      index = text.indexOf('{', found.end);
+      continue;
     }
     index = text.indexOf('{', index + 1);
+  }
+  return objects;
+}
+
+function jsonObjectAt(text, index) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let pos = index; pos < text.length; pos += 1) {
+    const ch = text[pos];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const obj = JSON.parse(text.slice(index, pos + 1));
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) return { obj, end: pos + 1 };
+        } catch { /* 不是合法 JSON，继续找下一个起点 */ }
+        return null;
+      }
+    }
   }
   return null;
 }

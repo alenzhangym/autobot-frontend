@@ -384,7 +384,8 @@ function createLineEmitter(onStream) {
   const buffers = { stdout: '', stderr: '' };
   const emit = (stream, text) => {
     if (!onStream) return;
-    const line = text.replace(/\r$/, '');
+    // 去掉终端着色/光标控制：hermes 的工具预览会把 ANSI 序列写进输出。
+    const line = text.replace(/\r$/, '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
     // 会话不存在的报错属于内部探测信息，已经由编排器提示，不再刷到实时输出里。
     if (/No session found matching/i.test(line)) return;
     // hermes 的命令行噪音（配置告警、session_id 行）不进角色实时输出。
