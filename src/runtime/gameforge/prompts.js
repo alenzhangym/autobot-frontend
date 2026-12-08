@@ -5,7 +5,7 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 {
   "goal": "本轮目标，一句话",
   "tasks": [
-    {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2", "deps": [1], "candidates": ["R1"]}
+    {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2", "deps": [1], "candidates": ["R1"], "reuse_task_id": "可选：复用 backlog 中某个未闭合任务的 ID"}
   ],
   "decisions": [{"key": "决策名", "value": "决策内容"}],
   "notes": "补充说明，可为空"
@@ -13,10 +13,12 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 要求：
 - tasks 只分配给执行角色，不分配给自己。
 - 只为本轮确有交付的角色安排任务（优先 P0/P1）；本轮无事可做的角色不要硬凑任务，在 notes 里说明原因。
+- 不要重派「已完成任务清单」中的任务；如果确实是同一件事的延续，用 reuse_task_id 引用原任务 ID，而不是新起标题。
 - 任务来源优先级：① 未闭合任务修复；② 现场侦察候选；③ 开放式优化维度（见下方清单）。
 - 用 candidates 填侦察候选项 ID；引用优化维度时在 detail 里写「维度：性能/体验/…」并给出当前证据（文件+行号或指标）。
 - 即使候选清单已清空，只要初始目标/用户诉求还没被完全满足，也必须从优化维度派生任务，不要直接返回空数组。
 - deps 只能引用本轮其它任务，填任务序号（从 1 开始）或任务标题；没有依赖填 []。计划会直接下发执行，请把依赖顺序写清楚，不依赖用户逐轮确认。
+- 接入/联调/验证/回归/冒烟/收口/复核/验收类任务必须声明 deps，指向被验证的上游任务，否则下游拿不到可核对的交付摘要。
 - 每个任务必须有可验证的验收标准；无法验证的任务不要派发。
 - 一个任务必须能被一个角色在一轮内完成，否则拆成有依赖关系的多个任务。
 - 只有在「初始目标已达成且所有优化维度都已评估为无需处理」时，tasks 才返回空数组。`;
@@ -80,6 +82,7 @@ export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
 - 只能依据交付物、证据（文件+行号 / 命令+输出 / artifact）与验收标准判定，不得凭印象给 pass。
 - 任务没有可核对证据时一律判 partial，并在 evidence_check 中写明缺少什么证据。
 - 有源码改动（changes 非空）但没有任何 git 提交证据时判 partial，并要求补齐提交记录。
+- 接入/联调/验证/回归类任务若完全没有引用上游任务的交付（结果文件、变更文件或证据），判 partial。
 - 证据与结论矛盾时必须判 fail 并指出矛盾点。`;
 
 export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
@@ -133,7 +136,7 @@ ${roster}
 
 export function planUserPrompt({
   round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history,
-  objective, recon, dimensions = OPTIMIZATION_DIMENSIONS,
+  objective, recon, dimensions = OPTIMIZATION_DIMENSIONS, closedTasks = [],
 }) {
   const openText = (openTasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
@@ -161,6 +164,11 @@ ${history || '（这是第一轮）'}
 
 # 未闭合任务
 ${openText}
+
+# 已完成任务清单（禁止重派；如需延续请用 reuse_task_id）
+${(closedTasks || []).length
+    ? closedTasks.map((t) => `- ${t.id} [${t.owner}] ${t.title}：${t.status}`).join('\n')
+    : '（无）'}
 
 # 可派发角色
 ${(executionRoles || []).join(', ')}

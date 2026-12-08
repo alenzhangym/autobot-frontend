@@ -156,10 +156,37 @@ export class ContextBuilder {
 
   static renderInbox(inbox) {
     if (!inbox || inbox.length === 0) return '（收件箱为空）';
-    return inbox.map((msg) => {
-      const reply = msg.requiresReply ? ' [需回复]' : '';
-      const about = msg.about && msg.about.taskId ? ` {任务 ${msg.about.taskId}}` : '';
-      return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[${msg.type}] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject}${reply}${about}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
+    // 同一任务的多条上游交接合并成一条，避免 3–5 条长文挤占收件箱预算。
+    const handoffs = new Map();
+    const rendered = [];
+    for (const msg of inbox) {
+      const taskId = msg.about && msg.about.taskId;
+      if (msg.type === 'handoff' && taskId) {
+        if (!handoffs.has(taskId)) {
+          handoffs.set(taskId, []);
+          rendered.push({ kind: 'handoff', taskId });
+        }
+        handoffs.get(taskId).push(msg);
+        continue;
+      }
+      rendered.push({ kind: 'msg', msg });
+    }
+    return rendered.map((entry) => {
+      if (entry.kind === 'msg') {
+        const msg = entry.msg;
+        const reply = msg.requiresReply ? ' [需回复]' : '';
+        const about = msg.about && msg.about.taskId ? ` {任务 ${msg.about.taskId}}` : '';
+        return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[${msg.type}] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject}${reply}${about}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
+      }
+      const list = handoffs.get(entry.taskId) || [];
+      if (list.length === 1) {
+        const msg = list[0];
+        return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[handoff] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject} {任务 ${entry.taskId}}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
+      }
+      const lines = list.map(
+        (msg) => `  · ${msg.payload?.upstreamTaskId || msg.sender}：${(msg.body || '').replace(/\n/g, ' ').slice(0, 200)}`,
+      );
+      return `- [handoff 汇总] 任务 ${entry.taskId} 收到 ${list.length} 条上游交付\n${lines.join('\n')}`;
     }).join('\n');
   }
 

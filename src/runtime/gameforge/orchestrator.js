@@ -44,6 +44,16 @@ export function normalizeTitle(title) {
     .replace(/[：:，,。.、；;（）()【】\[\]"'“”‘’]/g, '');
 }
 
+/** 去掉标题里的括号补充（「（纯 FE）」「（≡T2-C4）」等），避免同一件事因描述差异被当成新任务。 */
+function stripTitleNotes(title) {
+  return String(title || '').replace(/[(（][^()（）]*[)）]/g, '');
+}
+
+/** 任务指纹：负责人 + 去补充说明后的标题，用于判断两次派发是不是同一件事。 */
+export function taskFingerprint(owner, title) {
+  return `${owner}::${normalizeTitle(stripTitleNotes(title))}`;
+}
+
 export class Orchestrator extends EventEmitter {
   constructor(config) {
     super();
@@ -506,6 +516,7 @@ export class Orchestrator extends EventEmitter {
         history,
         objective: this.config.objective,
         recon: reconBrief,
+        closedTasks: this.closedTaskBrief(),
       });
       const result = await this.callLlm(round, 'plan', producer.id, system, user, {
         phase: 'plan',
@@ -585,6 +596,14 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** 计划归一化：负责人校验、候选落地、预算裁剪、ID 分配与依赖解析。 */
+  /** 已闭合任务简报：喂给制作人，避免把已完成的事重新派一遍。 */
+  closedTaskBrief(limit = 40) {
+    return [...this.tasks.values()]
+      .filter((t) => t.status === 'done' || t.status === 'blocked')
+      .slice(-limit)
+      .map((t) => ({ id: t.id, owner: t.owner, title: t.title, status: t.status }));
+  }
+
   normalizePlan(round, obj, openTasks, source) {
     const producer = this.pack.roles[this.pack.planner];
     const goal = String(obj.goal || '').trim() || `第${round}轮优化`;
@@ -610,6 +629,8 @@ export class Orchestrator extends EventEmitter {
         priority: ['P0', 'P1', 'P2'].includes(item.priority) ? item.priority : 'P1',
         depsRaw: Array.isArray(item.deps) ? item.deps : [],
         reconRefs,
+        // 显式复用某个 backlog 任务（制作人可避免因标题措辞变化而重复派发）。
+        reuseTaskId: String(item.reuse_task_id || item.reuseTaskId || '').trim(),
       });
     }
 
@@ -644,36 +665,54 @@ export class Orchestrator extends EventEmitter {
       }
     }
 
-    // 去重：同角色同标题的任务只保留一份。上一轮 carry_over 生成的 T{n}-C* 与
-    // 本轮计划里的同标题任务曾同时存在，导致角色把同一件事重复做一遍。
-    const existing = new Map();
+    // 去重与防重派：同角色同指纹（忽略「（纯 FE）」这类括号补充）视为同一件事。
+    // 未闭合任务 → 复用；已完成任务 → 不再重派，避免出现「第 N 次重复派发、零改动收口」。
+    const byId = new Map();
+    const openByFp = new Map();
+    const closedByFp = new Map();
     for (const task of this.tasks.values()) {
-      if (isOpen(task)) existing.set(`${task.owner}::${normalizeTitle(task.title)}`, task);
+      byId.set(task.id, task);
+      const fp = taskFingerprint(task.owner, task.title);
+      if (isOpen(task)) openByFp.set(fp, task);
+      else if (task.status === 'done' || task.status === 'blocked') closedByFp.set(fp, task);
     }
     const deduped = [];
     const seenKeys = new Set();
+    let skippedClosed = 0;
     for (const item of selected) {
-      const key = `${item.owner}::${normalizeTitle(item.title)}`;
-      if (seenKeys.has(key)) {
+      const fp = taskFingerprint(item.owner, item.title);
+      if (seenKeys.has(fp)) {
         this.roundCtx.caveats.push(`计划内重复任务已合并：${item.title}`);
         continue;
       }
-      seenKeys.add(key);
-      const prev = existing.get(key);
-      if (prev) {
+      seenKeys.add(fp);
+
+      const reuse = item.reuseTaskId ? byId.get(item.reuseTaskId) : null;
+      const prevOpen = (reuse && isOpen(reuse)) ? reuse : openByFp.get(fp);
+      if (prevOpen) {
         // 沿用未闭合任务，但把计划里更完整的说明/验收补进去，避免丢掉新信息。
-        if (item.detail && !prev.detail.includes(item.detail)) {
-          prev.detail = `${prev.detail}\n补充：${item.detail}`.slice(0, 4000);
+        if (item.detail && !prevOpen.detail.includes(item.detail)) {
+          prevOpen.detail = `${prevOpen.detail}\n补充：${item.detail}`.slice(0, 4000);
         }
-        if (item.acceptance && !prev.acceptance.includes(item.acceptance)) {
-          prev.acceptance = `${prev.acceptance}\n补充：${item.acceptance}`.slice(0, 2000);
+        if (item.acceptance && !prevOpen.acceptance.includes(item.acceptance)) {
+          prevOpen.acceptance = `${prevOpen.acceptance}\n补充：${item.acceptance}`.slice(0, 2000);
         }
-        this.roundCtx.caveats.push(`与未闭合任务 ${prev.id} 重复，沿用原任务：${item.title}`);
+        item.reuseTask = prevOpen;
+        this.roundCtx.caveats.push(`与未闭合任务 ${prevOpen.id} 相同，沿用原任务：${item.title}`);
+        continue;
+      }
+      const closed = reuse || closedByFp.get(fp);
+      if (closed) {
+        skippedClosed += 1;
+        this.roundCtx.caveats.push(`「${item.title}」与已完成任务 ${closed.id} 是同一件事，本轮不重派`);
         continue;
       }
       deduped.push(item);
     }
     selected = deduped;
+    if (skippedClosed) {
+      this.roundCtx.caveats.push(`本轮拦截 ${skippedClosed} 个已完成任务的重复派发，避免空转交接`);
+    }
 
     // B：单角色调用配额。角色每轮最多 maxCallsPerRolePerRound 次调用，
     // 超过配额的任务在计划阶段就顺延，而不是执行到一半耗尽预算、其他角色零执行。
@@ -732,12 +771,31 @@ export class Orchestrator extends EventEmitter {
       this.roundCtx.caveats.push(`计划未覆盖全部角色，已为 ${filled.join('、')} 补齐任务`);
     }
 
-    const tasks = selected.map((item, index) => ({
-      ...item,
-      id: `T${round}-${index + 1}`,
-      deps: [],
-    }));
+    // 复用任务保持原 ID / 原依赖；新任务按本轮顺序编号。
+    const tasks = [];
+    let seq = 0;
+    for (const item of selected) {
+      if (item.reuseTask) {
+        if (!tasks.includes(item.reuseTask)) tasks.push(item.reuseTask);
+        continue;
+      }
+      seq += 1;
+      const { reuseTask, reuseTaskId, ...rest } = item;
+      tasks.push({ ...rest, id: `T${round}-${seq}`, deps: [] });
+    }
     const dagResult = linkDependencies(tasks, this.roundCtx.caveats);
+
+    // B：接入/验证类任务必须有上游依赖，否则下游拿不到可核对的交付摘要。
+    const DEP_KEYWORDS = /接入|联调|验证|回归|冒烟|收口|复核|验收/;
+    const noDep = tasks.filter(
+      (t) => !(t.deps || []).length && t.priority !== 'P2' && DEP_KEYWORDS.test(t.title),
+    );
+    if (noDep.length) {
+      this.roundCtx.caveats.push(
+        `以下任务属于接入/验证类但未声明上游依赖，评审会要求补充来源证据：`
+        + noDep.map((t) => `${t.id}「${t.title}」`).join('、'),
+      );
+    }
 
     const decisions = Array.isArray(obj.decisions) ? obj.decisions : [];
     if (decisions.length) {
@@ -1544,19 +1602,32 @@ export class Orchestrator extends EventEmitter {
       (t) => isOpen(t) && (t.deps || []).includes(task.id),
     );
     for (const next of downstream) {
+      // C：交接只保留下游真正要用的信息（摘要/改动文件/待确认），并给出具体诉求，
+      // 避免同一任务收到多条几百字长文把收件箱挤满。
+      const files = (result.changes || []).map((c) => c.path).filter(Boolean).slice(0, 5);
+      const ask = `使用 ${task.id} 的交付推进「${next.title}」`
+        + `${files.length ? `，优先核对 ${files.join('、')}` : ''}`
+        + `${next.acceptance ? `；验收点：${String(next.acceptance).replace(/\s+/g, ' ').slice(0, 80)}` : ''}`;
+      const body = [
+        `${task.id} ${task.title} 已完成（${result.status}）`,
+        `摘要：${(result.summary || '（无摘要）').slice(0, 300)}`,
+        files.length ? `改动文件：${files.join('、')}` : '',
+        (result.openQuestions || []).length ? `待确认：${result.openQuestions.slice(0, 3).join('；')}` : '',
+        `结果文件：${resultRel}`,
+      ].filter(Boolean).join('\n');
       this.bus.send({
         round,
         sender: roleId,
         recipients: [next.owner],
         type: 'handoff',
         subject: `上游交付：${task.id} → ${next.id}`,
-        body: `${task.title} 已完成：${(result.summary || '').slice(0, 400)}\n`
-          + `请据此推进：${next.title}\n结果文件：${resultRel}`,
+        body,
         payload: {
           taskId: next.id,
-          ask: `基于 ${task.id} 的交付推进本任务`,
+          ask,
           upstreamTaskId: task.id,
           upstreamResult: resultRel,
+          files,
         },
         about: { taskId: next.id, upstreamTaskId: task.id, resultPath: resultRel },
         dedupeKey: `${next.id}:handoff:${task.id}`,
