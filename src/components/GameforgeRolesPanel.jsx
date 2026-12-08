@@ -214,7 +214,8 @@ export default function GameforgeRolesPanel({
         <div style={{ padding: 16 }}><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无角色" /></div>
       )}
 
-      {roles.map((role) => {
+      <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+        {roles.map((role) => {
         const state = activity[role.id]?.status || 'idle'
         const meta = STATUS_META[state] || STATUS_META.idle
         const hint = activity[role.id]?.text || ''
@@ -269,6 +270,7 @@ export default function GameforgeRolesPanel({
           </div>
         )
       })}
+      </div>
 
       <div
         onClick={() => setShowMessages((prev) => !prev)}

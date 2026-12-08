@@ -59,9 +59,9 @@ export class Orchestrator extends EventEmitter {
       maxConcurrentRolesPerRound: 2,
       objective: '',
       // 每轮预算：任务数 / 角色调用数 / 单角色调用上限
-      maxTasksPerRound: 8,
-      // 5 个角色各 2 次调用 + 规划/评审/决策，留出余量，避免第 2 个任务永远排不上。
-      maxRoleCallsPerRound: 14,
+      // 0 表示按角色数量自适应（见构造函数），显式传值则以传入为准。
+      maxTasksPerRound: 0,
+      maxRoleCallsPerRound: 0,
       maxCallsPerRolePerRound: 3,
       // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
@@ -81,8 +81,15 @@ export class Orchestrator extends EventEmitter {
       ...config,
     };
     this.workspace = new Workspace(config.project);
-    this.pack = RolePack.load(this.config.rolePack);
-    // 用户在本项目里对角色做的设定（名称/定位/温度/交付物/章程），运行开始前叠加。
+    // 项目级 .gameforge/role-pack.json 优先，允许项目自定义角色集合与工作流。
+    this.pack = RolePack.load(this.config.rolePack, { projectDir: this.workspace.root });
+    // 预算默认值随角色规模自适应：角色越多，单轮任务数与总调用数要同步放大，
+    // 否则新增角色会永远排在配额之外（0 表示按角色数推导，可被显式配置覆盖）。
+    const execCount = Math.max(1, this.pack.executionOrder.length);
+    this.config.maxTasksPerRound = Math.max(1, Number(this.config.maxTasksPerRound) || execCount + 2);
+    this.config.maxRoleCallsPerRound = Math.max(
+      1, Number(this.config.maxRoleCallsPerRound) || execCount * 2 + 3,
+    );
     this.roleOverrides = loadRoleOverrides(this.workspace.root);
     applyRoleOverrides(this.pack, this.roleOverrides);
     this.runId = config.runId || `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -669,8 +676,11 @@ export class Orchestrator extends EventEmitter {
       if (isOpen(task)) covered.add(task.owner);
     }
     const filled = [];
-    for (const roleId of this.pack.executionOrder) {
+    // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
+    // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
+    for (const roleId of this.pack.essentialRoles) {
       if (covered.has(roleId)) continue;
+      if (selected.length >= maxTasks) break;
       // 配额已满的角色本轮不再补任务，否则补齐会把刚裁掉的任务又加回来。
       if ((roleLoad[roleId] || 0) >= roleQuota) continue;
       const role = this.pack.roles[roleId];
@@ -1606,13 +1616,16 @@ export class Orchestrator extends EventEmitter {
         this.reviewFallbacks += 1;
         this.roundCtx.caveats.push(`评审输出不可解析，任务保持未闭合：${(result.error || '').slice(0, 160)}`);
         for (const task of candidates) {
-          allVerdicts.push({ task_id: task.id, status: 'partial', reason: '评审未返回可解析结论', defects: ['缺少有效评审证据'] });
+          allVerdicts.push({
+            task_id: task.id, status: 'partial', reason: '评审未返回可解析结论',
+            defects: ['缺少有效评审证据'], reviewer: reviewerId,
+          });
         }
         continue;
       }
       const normalized = prompts.normalizeReviewOutput(obj);
       if (normalized.summary) summaries.push(normalized.summary);
-      allVerdicts.push(...normalized.verdicts);
+      allVerdicts.push(...normalized.verdicts.map((v) => ({ ...v, reviewer: reviewerId })));
     }
 
     const merged = mergeVerdicts(allVerdicts, candidates);
@@ -1646,7 +1659,8 @@ export class Orchestrator extends EventEmitter {
         type: 'verdict', round, taskId: task.id, taskTitle: task.title,
         owner: task.owner, verdict: { ...verdict, status }, status,
       });
-      const reviewerId = this.pack.reviewers[0] || this.pack.planner;
+      // 双评审下 sender 用实际给出该结论的评审角色，避免所有 verdict 都记在 QA 名下。
+      const reviewerId = verdict.reviewer || this.pack.reviewers[0] || this.pack.planner;
       // P1-1 返工闭环：未通过时把缺陷整理成 rework 退回原负责人；返工次数用尽则升级制作人。
       let reworkExhausted = false;
       if (status === 'pass') {
@@ -1720,9 +1734,11 @@ export class Orchestrator extends EventEmitter {
             verdict: verdictType,
             reason: verdict.reason || '',
             defects: verdict.defects || [],
+            reviewer: reviewerId,
           },
           about: { taskId: task.id },
-          dedupeKey: `${task.id}:verdict:r${round}`,
+          // 双评审时两个评审各自一条回执，dedupeKey 必须带评审角色，否则第二条会被去重吞掉。
+          dedupeKey: `${task.id}:verdict:r${round}:${reviewerId}`,
           priority: verdictType === 'pass' ? 'P2' : 'P0',
         });
         if (verdictType !== 'pass') {

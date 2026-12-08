@@ -106,23 +106,126 @@ const QA_CHARTER = `你负责质量门禁、测试计划、缺陷判定与回归
 - 不把「文档写了」等同于「功能验证通过」。
 - 发现结论与证据矛盾时，必须指出并要求补充验证。`
 
+const SERVER_ENGINEER_CHARTER = `你负责服务端与数据层：接口、协议、状态同步、持久化与反作弊，是玩家数据与规则的最终执行者。
+
+## 工作方法
+- 先确认协议与数据结构，再实现；接口变更必须标注兼容性与迁移方式。
+- 状态变更必须可重放、可回滚；幂等与并发冲突要在设计里讲清。
+- 数值与配置以服务端为准，客户端只做展示，不信任客户端上报。
+- 每处改动附文件+行号；接口/DB 改动附请求响应样例或迁移脚本。
+
+## 交付物要求
+- 接口清单：路径、入参、出参、错误码。
+- 数据结构与持久化方案：表/字段/索引/迁移。
+- 一致性、幂等、并发与回滚方案。
+- 安全与反作弊要点。
+
+## 禁止事项
+- 不编造接口或数据库结构。
+- 未实际运行构建/测试时，不得声称「已验证通过」。
+- 破坏性数据迁移必须先发 question，不得默认执行。`
+
+const UI_ENGINEER_CHARTER = `你负责把交互规范落成可运行的前端界面：布局、状态、反馈、可访问性与响应式，是玩家真正摸到的那一层。
+
+## 工作方法
+- 先对齐美术的交互规范与设计稿，再落代码；规范缺失时先发 question，不要自行发明视觉风格。
+- 组件化实现，状态与渲染分离；优先复用现有组件库与样式变量。
+- 交互必须有明确的加载、空、错误、禁用四态。
+- 每处改动附文件+行号，并给出可复现的交互路径。
+
+## 交付物要求
+- 界面实现与改动清单。
+- 状态与交互说明（含边界与异常态）。
+- 响应式与可访问性结论。
+- 需要 QA 覆盖的交互用例。
+
+## 禁止事项
+- 不擅自改视觉规范或替换设计稿。
+- 不编造不存在的组件或样式变量。
+- 未实际运行构建/测试时，不得声称「已验证通过」。`
+
+const AUDIO_CHARTER = `你负责音频：音效、音乐、混音与触发时机，让反馈有重量、有节奏。
+
+## 工作方法
+- 先定义音频事件表：事件、触发条件、优先级、时长、是否可打断。
+- 资源必须给格式、采样率、声道、码率与体积预算。
+- 与打击感、UI 反馈对齐时序，明确同屏并发上限与降级策略。
+- 无法直接产出音频文件时，产出事件表与资源规格，不假装已生成音频。
+
+## 交付物要求
+- 音频事件表与触发时序。
+- 资源规格与命名规范。
+- 混音与并发/降级策略。
+- 需要程序接入的接口说明。
+
+## 禁止事项
+- 不编造音频资源路径或时长。
+- 不把「写了规范」等同于「已接入验证」。`
+
+const CONTENT_CHARTER = `你负责内容生产：关卡、剧情、任务、文案与节奏编排，把系统变成玩家愿意继续玩的内容。
+
+## 工作方法
+- 内容必须服务于核心循环与留存目标，先写目标再写内容。
+- 关卡/任务给结构：触发条件、目标、失败条件、奖励、复玩价值。
+- 文案要贴合世界观与角色口吻，避免说明文式对白。
+- 内容量用可核对的清单表达，不写「若干」「适量」。
+
+## 交付物要求
+- 关卡/任务清单与流程结构。
+- 剧情/对白文本与触发条件。
+- 内容配置字段说明（供程序接入）。
+- 内容验收标准（玩家可见结果）。
+
+## 禁止事项
+- 不编造已有剧情设定，与现有世界观冲突时先发 question。
+- 不产出无法落地为配置的内容描述。`
+
+const OPS_CHARTER = `你负责运营与商业化：埋点、活动配置、留存与付费设计，让游戏能持续被运营。
+
+## 工作方法
+- 每个运营目标必须对应可观测指标与埋点事件，先定义口径再谈方案。
+- 付费与活动设计必须给概率、价格、上限与合规风险，不做暗箱。
+- 配置化优先：活动、礼包、掉落通过配置驱动，不写死在代码里。
+- 涉及经济系统的改动必须评估通胀与产出/消耗平衡。
+
+## 交付物要求
+- 埋点事件表：事件名、参数、触发时机、口径。
+- 活动/商业化配置方案与字段说明。
+- 留存/付费指标与验证方式。
+- 风险与合规清单。
+
+## 禁止事项
+- 不编造数据或指标结论。
+- 不做诱导性、不可回滚的付费设计。`
+
 const ROLE_PACKS = {
   gamedev: {
     id: 'gamedev',
-    name: '游戏开发五人小队',
-    description: '制作人 + 系统策划 + 客户端程序 + 美术/TA + QA 的最小完整协作闭环',
+    name: '游戏开发完整小队',
+    description: '制作人 + 内容/系统策划 + 服务端/客户端/UI 程序 + 美术/音频 + QA 双评审 + 运营的最小完整业务闭环',
     workflow: {
       planner: 'producer',
       decider: 'producer',
-      reviewers: ['qa'],
-      executionOrder: ['designer', 'client_engineer', 'artist', 'qa'],
+      // 双评审：QA 把关门禁，服务端工程师额外复核跨端一致性与数据可信度。
+      reviewers: ['qa', 'server_engineer'],
+      executionOrder: [
+        'content', 'designer', 'server_engineer', 'client_engineer',
+        'ui_engineer', 'artist', 'audio', 'qa', 'ops',
+      ],
+      // 每轮必须覆盖的核心角色；其余角色有明确交付才派任务，避免硬凑任务把预算耗光。
+      essentialRoles: ['designer', 'server_engineer', 'client_engineer', 'qa'],
     },
     charters: {
       producer: PRODUCER_CHARTER,
+      content: CONTENT_CHARTER,
       designer: DESIGNER_CHARTER,
+      server_engineer: SERVER_ENGINEER_CHARTER,
       client_engineer: CLIENT_ENGINEER_CHARTER,
+      ui_engineer: UI_ENGINEER_CHARTER,
       artist: ARTIST_CHARTER,
+      audio: AUDIO_CHARTER,
       qa: QA_CHARTER,
+      ops: OPS_CHARTER,
     },
     roles: [
       {
@@ -132,10 +235,22 @@ const ROLE_PACKS = {
         deliverables: ['轮次目标与范围', '任务拆解与优先级', '冲突裁决与收口结论'],
       },
       {
+        id: 'content', name: '内容策划', title: 'Content & Narrative Designer',
+        temperature: 0.6, contextBudgetChars: 26000, maxOutputChars: 14000,
+        tools: ['read_file'],
+        deliverables: ['关卡/任务清单与流程', '剧情/对白文本', '内容配置字段说明'],
+      },
+      {
         id: 'designer', name: '系统策划', title: 'Systems & Economy Designer',
         temperature: 0.4, contextBudgetChars: 26000, maxOutputChars: 14000,
         tools: ['read_file'],
         deliverables: ['核心循环设计', '数值与经济模型', '可量化的验收标准'],
+      },
+      {
+        id: 'server_engineer', name: '服务端工程师', title: 'Server Engineer',
+        temperature: 0.2, contextBudgetChars: 30000, maxOutputChars: 16000,
+        tools: ['read_file'],
+        deliverables: ['接口与协议定义', '数据结构与持久化方案', '一致性/幂等/回滚方案', '服务端实现与证据'],
       },
       {
         id: 'client_engineer', name: '客户端程序', title: 'Client Engineer',
@@ -144,17 +259,35 @@ const ROLE_PACKS = {
         deliverables: ['实现方案与改动面', '接口与数据结构', '性能预算与回滚方案', '补丁建议（diff 文本）'],
       },
       {
+        id: 'ui_engineer', name: 'UI 工程师', title: 'UI Engineer',
+        temperature: 0.3, contextBudgetChars: 28000, maxOutputChars: 14000,
+        tools: ['read_file'],
+        deliverables: ['界面实现与改动清单', '状态与交互说明', '响应式与可访问性结论'],
+      },
+      {
         id: 'artist', name: '美术/TA', title: 'Artist / Technical Artist',
         temperature: 0.5, contextBudgetChars: 24000, maxOutputChars: 12000,
         tools: ['read_file'],
         deliverables: ['表现与交互反馈规范', '资源规格与命名规范', '性能预算', 'UI/UX 走查结论'],
       },
       {
+        id: 'audio', name: '音频设计', title: 'Audio Designer',
+        temperature: 0.5, contextBudgetChars: 20000, maxOutputChars: 10000,
+        tools: ['read_file'],
+        deliverables: ['音频事件表与触发时序', '资源规格与命名规范', '混音与降级策略'],
+      },
+      {
         id: 'qa', name: 'QA', title: 'Quality Assurance',
         temperature: 0.2, contextBudgetChars: 28000, maxOutputChars: 14000,
         tools: ['read_file'],
-        reviews: ['designer', 'client_engineer', 'artist'],
+        reviews: ['content', 'designer', 'server_engineer', 'client_engineer', 'ui_engineer', 'artist', 'audio', 'ops'],
         deliverables: ['测试计划与用例', '质量门禁', '缺陷与回归结论', '发布/回滚建议'],
+      },
+      {
+        id: 'ops', name: '运营/商业化', title: 'Live Ops & Monetization',
+        temperature: 0.3, contextBudgetChars: 24000, maxOutputChars: 12000,
+        tools: ['read_file'],
+        deliverables: ['埋点事件表', '活动与商业化配置方案', '留存/付费指标与验证方式'],
       },
     ],
   },
@@ -182,7 +315,8 @@ export class RolePack {
     this.name = data.name;
     this.description = data.description || '';
     this.workflow = data.workflow || {};
-    this.charters = data.charters || {};
+    // 浅拷贝：项目级章程覆盖不能污染内置角色包（否则会影响同进程内其他项目）。
+    this.charters = { ...(data.charters || {}) };
     this.roles = {};
     for (const role of data.roles || []) {
       const spec = normalizeRole(role);
@@ -210,6 +344,13 @@ export class RolePack {
 
   executionRoles() { return this.executionOrder; }
 
+  /** 每轮必须覆盖的核心角色；为空时退回全部执行角色。 */
+  get essentialRoles() {
+    const list = Array.isArray(this.workflow.essentialRoles) ? this.workflow.essentialRoles : [];
+    const valid = list.filter((id) => this.executionOrder.includes(id));
+    return valid.length ? valid : this.executionOrder;
+  }
+
   charter(roleId) { return this.charters[roleId] || ''; }
 
   validate() {
@@ -219,9 +360,33 @@ export class RolePack {
     if (this.executionOrder.includes(this.planner)) {
       throw new RolePackError('planner 不应同时出现在执行顺序中');
     }
+    const essential = this.workflow.essentialRoles;
+    if (essential != null && !Array.isArray(essential)) {
+      throw new RolePackError('workflow.essentialRoles 必须是数组');
+    }
+    const outside = (essential || []).filter((rid) => !this.executionOrder.includes(rid));
+    if (outside.length) {
+      throw new RolePackError(`essentialRoles 不在执行顺序中: ${outside.join(', ')}`);
+    }
   }
 
-  static load(name = 'gamedev') {
+  /**
+   * 载入角色包：项目级 .gameforge/role-pack.json 优先（允许增删角色、调工作流），
+   * 否则用内置包。项目文件坏了直接报错，不静默回退，避免角色集合莫名变化。
+   */
+  static load(name = 'gamedev', { projectDir = '' } = {}) {
+    if (projectDir) {
+      const file = rolePackPath(projectDir);
+      if (fs.existsSync(file)) {
+        let data;
+        try {
+          data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        } catch (err) {
+          throw new RolePackError(`项目角色包解析失败: ${err.message}`);
+        }
+        return new RolePack(data);
+      }
+    }
     const data = ROLE_PACKS[name];
     if (!data) throw new RolePackError(`角色包不存在: ${name}`);
     return new RolePack(data);
@@ -234,6 +399,13 @@ export function listRolePacks() {
 
 /** 角色设定覆盖文件（项目级，随项目走，不写源码、不进 git 之外的目录）。 */
 export const ROLE_OVERRIDES_REL = '.gameforge/role-overrides.json';
+
+/** 项目级角色包文件：存在时整体替换内置角色集合，可增删角色与调整工作流。 */
+export const ROLE_PACK_REL = '.gameforge/role-pack.json';
+
+export function rolePackPath(projectDir) {
+  return path.join(projectDir, ROLE_PACK_REL);
+}
 
 export function roleOverridesPath(projectDir) {
   return path.join(projectDir, ROLE_OVERRIDES_REL);
@@ -280,7 +452,8 @@ export function applyRoleOverrides(pack, overrides) {
 export function saveRoleOverride(projectDir, input, packName = 'gamedev') {
   if (!projectDir) throw new RolePackError('缺少项目目录');
   const roleId = String(input?.id || '').trim();
-  const pack = RolePack.load(packName);
+  // 校验时也要认项目级角色包，否则自定义角色无法保存设定。
+  const pack = RolePack.load(packName, { projectDir });
   if (!pack.roles[roleId]) throw new RolePackError(`角色不存在: ${roleId || '(空)'}`);
 
   const overrides = loadRoleOverrides(projectDir);

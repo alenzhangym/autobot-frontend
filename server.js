@@ -2659,12 +2659,13 @@ app.post('/api/gameforge/sessions/:id/plan-decision', (req, res) => {
 });
 
 // ── 角色列表与角色设定（多角色开发右侧面板） ──────────────────────────────
-// 角色元数据来自内置角色包；用户改动以项目级覆盖文件保存，启动编排时叠加。
+// 角色元数据优先读项目级 .gameforge/role-pack.json；用户改动以项目级覆盖文件保存，启动编排时叠加。
 app.get('/api/gameforge/roles', (req, res) => {
   const projectDir = typeof req.query.projectDir === 'string' ? req.query.projectDir.trim() : '';
+  const hasDir = projectDir && fs.existsSync(projectDir) && fs.statSync(projectDir).isDirectory();
   try {
-    const pack = RolePack.load();
-    if (projectDir && fs.existsSync(projectDir) && fs.statSync(projectDir).isDirectory()) {
+    const pack = RolePack.load('gamedev', { projectDir: hasDir ? projectDir : '' });
+    if (hasDir) {
       applyRoleOverrides(pack, loadRoleOverrides(projectDir));
     }
     return res.json({
