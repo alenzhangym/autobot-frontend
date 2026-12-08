@@ -212,9 +212,11 @@ export class HermesService {
   }
 
   /** 会话名：角色 + 项目哈希，控制在 hermes 会话列表标题的展示宽度内（约 27 字符），
-   * 这样 `-c <名称>` 能精确命中；同一项目同一角色跨运行继续同一个会话。 */
+   * 会话名带 sessionId：同一聊天会话（含续跑）继续同一角色记忆，
+   * 而 /new 新建会话后会得到全新的命名会话，不复用之前的对话历史。 */
   sessionName(role) {
-    const tag = crypto.createHash('sha1').update(this.projectDir).digest('hex').slice(0, 6);
+    const sid = String(this.config.sessionId || this.config.runId || '');
+    const tag = crypto.createHash('sha1').update(`${this.projectDir}::${sid}`).digest('hex').slice(0, 6);
     const roleId = String(role || 'role').replace(/[^0-9A-Za-z._-]+/g, '-').slice(0, 14) || 'role';
     return `gf-${roleId}-${tag}`;
   }

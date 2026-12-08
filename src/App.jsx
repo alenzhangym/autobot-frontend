@@ -3210,6 +3210,55 @@ function App() {
    * 发送一条多角色开发指令：把用户诉求当作本轮目标交给端侧编排器，
    * 跑「计划 → 执行 → 评审 → 决策」连续轮次，角色消息实时追加到消息流。
    */
+  /**
+   * /new：开启一个全新的多角色任务会话。
+   * 新 sessionId 会让 hermes 使用新的命名会话（gf-<角色>-<hash>），不复用之前的角色记忆；
+   * run 目录、黑板与消息也都从零开始，和「续跑」正好相反。
+   */
+  const startFreshGameforgeSession = async (taskText = '') => {
+    if (!workspaceDir) {
+      message.warning('新会话需要先选择项目目录')
+      setWsPickerChannel('gameforge')
+      setShowWsPicker(true)
+      loadWsBrowse(getInitialBrowsePath())
+      return
+    }
+    const newId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+    endLiveLogSession()
+    closeGameforgeStream()
+    setActiveTab('chat')
+    setSessionId(newId)
+    setMessages([])
+    setGameforgePlan(null)
+    setGameforgePlanTasks([])
+    setGameforgeMessages([])
+    setGameforgeLogs([])
+    setGameforgeCalls([])
+    setGameforgeRoleActivity({})
+    setGameforgeRun(null)
+    setIsLoading(false)
+    setGameforgePlanSubmitting(false)
+    gameforgeSessionSeenRef.current = new Set()
+    setSessions(prev => [{
+      id: newId,
+      title: (taskText || '多角色新任务').slice(0, 30),
+      channel: 'gameforge',
+      taskType: null,
+      subType: null,
+      createdAt: new Date().toISOString(),
+    }, ...prev])
+    if (!taskText) {
+      setMessages([{
+        id: nextMsgId(),
+        role: 'assistant',
+        content: '已开启新的多角色任务会话（不复用之前的会话历史与角色记忆）。请直接描述要做的任务。',
+      }])
+      return
+    }
+    setMessages([{ id: nextMsgId(), role: 'user', content: taskText }])
+    await launchGameforgeRun({ sid: newId, objective: taskText, title: taskText.slice(0, 40) })
+  }
+
   const runGameforgeTurn = async (text) => {
     const localProblem = await detectLocalAgentProblem()
     if (localProblem) {
@@ -3224,12 +3273,6 @@ function App() {
       return
     }
 
-    setInput('')
-    setIsLoading(true)
-    setIsCancelling(false)
-    setGameforgePlan(null)
-    setGameforgePlanTasks([])
-    setGameforgeStatus({ label: '正在启动本机编排器', detail: '先做现场侦察，再让制作人出计划' })
     setMessages(prev => [...prev, { id: nextMsgId(), role: 'user', content: text }])
     if (!sessions.find(s => s.id === sessionId)) {
       setSessions(prev => [{
@@ -3239,8 +3282,18 @@ function App() {
         timestamp: new Date().toISOString(),
       }, ...prev])
     }
+    await launchGameforgeRun({ sid: sessionId, objective: text, title: text.slice(0, 40) || '多角色开发' })
+  }
 
+  /** 启动一次多角色运行：显式传 sid，便于 /new 切换会话后立刻用新会话启动。 */
+  const launchGameforgeRun = async ({ sid, objective, title }) => {
     const base = getLocalAgentBaseUrl()
+    setInput('')
+    setIsLoading(true)
+    setIsCancelling(false)
+    setGameforgePlan(null)
+    setGameforgePlanTasks([])
+    setGameforgeStatus({ label: '正在启动本机编排器', detail: '先做现场侦察，再让制作人出计划' })
     pushGameforgeLog({ role: '系统', stream: 'meta', text: `执行端 ${base}（本机 hermes；不会在服务器上执行）` })
     try {
       // 会话记录由端侧在开跑前直接写入服务端（sidecar → 后端），这里不再从浏览器
@@ -3249,11 +3302,11 @@ function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId,
-          title: text.slice(0, 40) || '多角色开发',
+          sessionId: sid,
+          title: title || '多角色开发',
           projectDir: workspaceDir,
           maxRounds: 3,
-          objective: text,
+          objective,
           backendHost: getBackendHost(),
           token: (() => { try { return localStorage.getItem('token') || '' } catch (e) { return '' } })(),
         }),
@@ -3263,7 +3316,7 @@ function App() {
         throw new Error(data.error || '端侧编排器启动失败')
       }
       setGameforgeRun({ runId: data.runId, status: 'running' })
-      subscribeGameforgeEvents()
+      subscribeGameforgeEvents(sid)
     } catch (e) {
       setMessages(prev => [...prev, {
         id: nextMsgId(),
@@ -3478,6 +3531,13 @@ function App() {
     // 端侧多角色开发：与 code 同级，直接交给本机编排器，不走后端 /chat。
     const isGameforgeSess = currentSession?.channel === 'gameforge'
       || (!currentSession?.channel && currentChannel === 'gameforge')
+    if (isGameforgeSess && /^\/new(\s|$)/i.test(text.trim())) {
+      // /new [任务]：新建会话并从零开始，不继承上一轮的角色记忆与运行记录。
+      const taskText = text.trim().replace(/^\/new\s*/i, '').trim()
+      setInput('')
+      await startFreshGameforgeSession(taskText)
+      return
+    }
     if (isGameforgeSess) {
       await runGameforgeTurn(text)
       return

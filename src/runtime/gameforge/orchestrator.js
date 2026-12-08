@@ -124,7 +124,8 @@ export class Orchestrator extends EventEmitter {
     this.contextStore = new RoleContextStore(this.store.contextsDir);
     this.contextBuilder = new ContextBuilder();
     this.hermes = new HermesService(
-      this.config.hermes,
+      // sessionId 参与 hermes 会话命名：同一会话续跑沿用记忆，/new 新会话则从零开始。
+      { ...this.config.hermes, sessionId: this.config.sessionId || '', runId: this.runId },
       this.store,
       this.workspace.root,
       (line) => this.log(line),
