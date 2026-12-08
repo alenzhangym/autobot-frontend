@@ -62,8 +62,10 @@ export class Orchestrator extends EventEmitter {
       rolePack: 'gamedev',
       maxMessagesPerRound: 40,
       maxArtifactChars: 40000,
-      // A：真实项目里一次 hermes 角色调用常要数分钟，默认给 3 小时墙钟，避免一轮没跑完就判超预算。
-      wallBudgetSec: 10800,
+      // 墙钟预算：0 表示不按总时长结束。单次调用由 hermes 进程存活/输出判断，
+      // 运行级只在「连续多轮无进展」、制作人收口或安全阀时停止。
+      // 只有显式传入正数时才按总时长兜底（例如无人值守的临时任务）。
+      wallBudgetSec: 0,
       // 没有实测样本时，按每次调用 5 分钟估算本轮任务数。
       expectedCallSec: 300,
       // D：不同角色可并发执行（同一角色仍串行，避免命名会话冲突）。
@@ -1240,23 +1242,27 @@ export class Orchestrator extends EventEmitter {
   }
 
   remainingSec() {
-    return Math.max(0, Number(this.config.wallBudgetSec || 0) - this.elapsedSec());
+    const budget = Number(this.config.wallBudgetSec || 0);
+    // -1 表示不限时：任务跑多久都行，只看角色是否还在产出。
+    if (budget <= 0) return -1;
+    return Math.max(0, budget - this.elapsedSec());
   }
 
   /**
-   * A：按剩余墙钟预算反推本轮可执行任务数。
+   * A：按剩余墙钟预算反推本轮可执行任务数（仅在设置了墙钟时生效）。
    * 预留评审+决策两次调用与 10% 余量；每个任务按一次角色调用 + 20% 读取/重试开销估算。
    */
   budgetAwareTaskLimit() {
     const configured = Math.max(1, Number(this.config.maxTasksPerRound) || 8);
     const perCall = this.roleCallSec();
-    const remaining = this.remainingSec();
-    const usable = remaining - perCall * 2 - remaining * 0.1;
-    if (usable <= 0) return 1;
-    const slots = Math.floor(usable / (perCall * 1.2));
     // 同时受本轮总调用余额约束：已花掉的规划调用要从配额里扣除。
     const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
     const callsLeft = Math.max(1, maxRound - (this.roundCtx.llmCalls || 0));
+    const remaining = this.remainingSec();
+    if (remaining < 0) return Math.max(1, Math.min(configured, callsLeft));
+    const usable = remaining - perCall * 2 - remaining * 0.1;
+    if (usable <= 0) return 1;
+    const slots = Math.floor(usable / (perCall * 1.2));
     return Math.max(1, Math.min(configured, slots, callsLeft));
   }
 
@@ -1941,7 +1947,7 @@ export class Orchestrator extends EventEmitter {
         hard: this.hardRoundLimit,
         mode: this.roundLimitMode,
         elapsedMin: Math.round(this.elapsedSec() / 60),
-        remainingMin: Math.round(this.remainingSec() / 60),
+        remainingMin: this.remainingSec() < 0 ? -1 : Math.round(this.remainingSec() / 60),
       },
       progress: {
         done: allTasks.filter((t) => t.status === 'done').length,
@@ -2361,7 +2367,9 @@ export class Orchestrator extends EventEmitter {
   }
 
   wallExceeded() {
-    return (Date.now() - this.startedAt) / 1000 > this.config.wallBudgetSec;
+    const budget = Number(this.config.wallBudgetSec || 0);
+    if (budget <= 0) return false;
+    return this.elapsedSec() > budget;
   }
 
   roundBudgetReport() {

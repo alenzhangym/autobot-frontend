@@ -223,8 +223,11 @@ export function decideUserPrompt({
   const taskLines = (tasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}: ${t.status}；备注 ${(t.notes || []).join('；') || '无'}`)
     .join('\n') || '（本轮无任务）';
+  const remainText = Number(budget.remainingMin) >= 0
+    ? `剩余约 ${budget.remainingMin} 分钟`
+    : '不设总时长上限（只要角色还在持续产出就可以继续）';
   const budgetLine = `软参考 ${budget.soft ?? '-'} 轮 / 安全阀 ${budget.hard ?? '-'} 轮；`
-    + `已用约 ${budget.elapsedMin ?? '-'} 分钟，剩余约 ${budget.remainingMin ?? '-'} 分钟`;
+    + `已用约 ${budget.elapsedMin ?? '-'} 分钟，${remainText}`;
   const progressLine = `已完成 ${progress.done ?? 0}，未闭合 ${progress.open ?? 0}，`
     + `返工无进展 ${progress.rework ?? 0} 项，升级问题 ${progress.escalations ?? 0} 次，`
     + `制作人仲裁 ${progress.arbitrations ?? 0} 次`;
