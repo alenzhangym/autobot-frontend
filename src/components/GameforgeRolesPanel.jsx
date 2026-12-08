@@ -19,6 +19,7 @@ const STATUS_META = {
 const TYPE_META = {
   task: { label: '派单', color: '#d4a574' },
   result: { label: '交付', color: '#6fbf73' },
+  commit: { label: '提交', color: '#56b6c2' },
   verdict: { label: '评审', color: '#c9a227' },
   rework: { label: '返工', color: '#e06c75' },
   handoff: { label: '交接', color: '#7aa2f7' },

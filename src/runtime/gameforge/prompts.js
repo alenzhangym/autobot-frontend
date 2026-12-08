@@ -65,6 +65,7 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 - 声称 task_status=done 时必须至少给出一条可核对证据；没有证据只能给 partial。
 - file 证据的路径必须真实存在于项目内，行号必须能核对；不得编造路径、命令或输出。
 - artifact 证据必须是本次 artifacts 中真实产出的文件。
+- changes 是你声明要提交的源码文件集合：系统会按这个列表执行 git add（不改动其它文件），所以要写全、不要写无关文件。
 - 需要读取代码时，把路径放进 read_requests，系统会读取后再给你一次作答机会。`;
 
 export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
@@ -78,6 +79,7 @@ export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
 要求：
 - 只能依据交付物、证据（文件+行号 / 命令+输出 / artifact）与验收标准判定，不得凭印象给 pass。
 - 任务没有可核对证据时一律判 partial，并在 evidence_check 中写明缺少什么证据。
+- 有源码改动（changes 非空）但没有任何 git 提交证据时判 partial，并要求补齐提交记录。
 - 证据与结论矛盾时必须判 fail 并指出矛盾点。`;
 
 export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
@@ -120,7 +122,13 @@ ${roster}
 8. 提交前先确认意图：只提交本轮由你改动或你职责范围内的文件，提交信息写清本轮改了什么；如果仓库已存在，不要擅自改写历史或切换分支。
 9. 建议（非强制）：初始化仓库时顺手写 .gitignore，排除 .gameforge/、node_modules/、构建产物等运行数据，避免把运行日志当源码提交。
 10. 破坏性操作要先确认：git reset --hard、git clean -f、删除他人未提交改动、强制推送、改写已发布历史，必须先发 question 给制作人，得到明确答复后再执行。
-11. 关键 git 操作（init / commit / 分支变更）要在 evidence 里附命令与输出摘要，让评审可复核；日常只读查询（status/diff/log）不必逐条上报。`;
+11. 关键 git 操作（init / commit / 分支变更）要在 evidence 里附命令与输出摘要，让评审可复核；日常只读查询（status/diff/log）不必逐条上报。
+
+# 产物提交约定
+12. 产物分两类：① 源码、配置、测试、资源清单等进入项目仓库的文件——必须提交；② 说明性文档、报告、diff 建议——写到 run 目录，不提交。
+13. 每个任务完成后，若改动了项目文件，必须在本轮内提交：只 add 你声明过的文件（禁止 git add -A），提交信息格式为「[任务ID] 角色ID: 摘要」。
+14. 禁止提交 .gameforge/、构建产物、依赖目录与密钥文件；拿不准时先发 question 给制作人。
+15. 无法提交（无权限、合并冲突、索引锁）时不要静默跳过：发 question 说明原因；系统也会在结果里记录「未提交」并汇总到运行状态。`;
 }
 
 export function planUserPrompt({

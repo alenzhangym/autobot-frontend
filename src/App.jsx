@@ -3122,6 +3122,20 @@ function App() {
           subject: `${event.taskId} 交付 · ${event.status}${(event.problems || []).length ? '（自检未通过）' : ''}`,
           taskId: event.taskId,
         }].slice(-400))
+      } else if (event.type === 'git.committed') {
+        // 产物提交约定：源码改动已按 task 粒度提交，泳道里给出 hash 便于追溯。
+        setGameforgeMessages(prev => [...prev, {
+          id: `git-${event.hash}-${event.taskId}`,
+          round: event.round,
+          seq: null,
+          from: event.role,
+          to: [],
+          type: 'commit',
+          subject: `提交 ${event.hash}：${(event.files || []).length} 个文件`,
+          taskId: event.taskId,
+        }].slice(-400))
+      } else if (event.type === 'git.missing') {
+        appendGameforgeMessage('系统', '项目未初始化 git，源码改动暂未提交；角色可在职责内自行 git init 建立基线。')
       } else if (event.type === 'escalation') {
         // P2-1: 问题超时升级给制作人。
         setGameforgeMessages(prev => [...prev, {

@@ -20,6 +20,7 @@ import { renderFinalReport, renderRoundReport } from './report.js';
 import * as prompts from './prompts.js';
 import { describeTasks, linkDependencies, blockedDeps, readyTasks } from './dag.js';
 import { buildResultEnvelope, validateResult } from './models.js';
+import { commitFiles as gitCommitFiles, isGitRepo } from './git.js';
 import { runRecon, renderReconBrief } from './recon.js';
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
@@ -160,6 +161,10 @@ export class Orchestrator extends EventEmitter {
     // A：实测调用耗时（毫秒），用于在计划阶段估算本轮能跑多少任务。
     this.callDurations = [];
     this.roleCallDurations = [];
+    // 产物提交约定：git 提交串行执行（避免 index.lock 冲突），并记录每次提交结果。
+    this.commitQueue = Promise.resolve();
+    this.gitCommits = [];
+    this.gitSkipped = [];
     this.profile = {};
     this.recon = null;
     this.projectBrief = '';
@@ -1396,6 +1401,21 @@ export class Orchestrator extends EventEmitter {
       if (!check.ok) {
         this.roundCtx.caveats.push(`${task.id} 结果自检未通过：${check.problems.join('；')}`);
       }
+      // 产物提交约定：先把声明的源码文件提交，再把提交证据写进结果，供下游与评审复核。
+      const gitOutcome = await this.commitTaskArtifacts(round, roleId, task, result);
+      if (gitOutcome) {
+        result.git = gitOutcome;
+        if (gitOutcome.committed) {
+          result.evidence.push({
+            kind: 'git',
+            target: gitOutcome.hash,
+            detail: `提交 ${gitOutcome.files.length} 个文件：${gitOutcome.files.join('、')}`,
+          });
+        } else if (task.status === 'done'
+          && gitOutcome.skipped !== 'clean' && gitOutcome.skipped !== 'no_repo') {
+          check.problems.push(`源码改动未提交 git（${gitOutcome.skipped}）`);
+        }
+      }
       // 每轮一份，重做（rework）时保留上一轮结果，便于追溯。
       const resultRel = this.store.writeJson(`results/${task.id}-r${round}.json`, { ...result, problems: check.problems });
       this.emitEvent({
@@ -1452,6 +1472,48 @@ export class Orchestrator extends EventEmitter {
     this.log(
       `[${round}] ${roleId}: ${task ? task.status : '仅答疑'}，产出 ${produced}，证据 ${evidence.length}，消息 ${output.messages.length}，${summary.slice(0, 60)}`,
     );
+  }
+
+  /**
+   * 产物提交约定：源码/配置/测试等进入仓库的产物必须提交；说明性文档留在 run 目录。
+   * 这里只提交结果里声明过的文件（不做 git add -A），并串行执行避免并发 index.lock 冲突。
+   */
+  async commitTaskArtifacts(round, roleId, task, result) {
+    const files = (result.changes || []).map((c) => c.path).filter(Boolean);
+    if (!files.length) return null;
+    const summary = String(result.summary || task.title || '').replace(/\s+/g, ' ').slice(0, 80);
+    const message = `[${task.id}] ${roleId}: ${summary}`;
+    const run = () => gitCommitFiles(this.workspace.root, files, message)
+      .catch((err) => ({ skipped: 'error', reason: String(err.message).slice(0, 200) }));
+    const pending = this.commitQueue.then(run, run);
+    this.commitQueue = pending.then(() => {}, () => {});
+    const outcome = await pending;
+
+    if (outcome.committed) {
+      this.gitCommits.push({
+        round, taskId: task.id, role: roleId, hash: outcome.hash, files: outcome.files,
+      });
+      this.emitEvent({
+        type: 'git.committed', round, taskId: task.id, role: roleId,
+        hash: outcome.hash, files: outcome.files,
+      });
+      this.log(`[${round}] ${roleId} 提交 ${task.id}: ${outcome.hash} (${outcome.files.length} 个文件)`);
+    } else if (outcome.skipped === 'no_repo') {
+      // 项目还没初始化仓库：不阻断，但明确告知一次（角色可在职责内自行 init）。
+      if (!this.gitNoRepo) {
+        this.gitNoRepo = true;
+        this.roundCtx.caveats.push('项目未初始化 git，源码改动暂未提交；角色可在职责范围内自行 git init 建立基线。');
+        this.emitEvent({ type: 'git.missing', round, role: roleId, taskId: task.id });
+      }
+    } else if (outcome.skipped !== 'clean') {
+      this.gitSkipped.push({
+        round, taskId: task.id, role: roleId, reason: outcome.skipped, detail: outcome.reason || '',
+      });
+      this.roundCtx.caveats.push(
+        `${task.id} 的源码改动未提交 git（${outcome.skipped}${outcome.reason ? `: ${outcome.reason}` : ''}）`,
+      );
+    }
+    return outcome;
   }
 
   /**
@@ -2035,6 +2097,10 @@ export class Orchestrator extends EventEmitter {
     if (this.reworkRounds) caveats.push(`有 ${this.reworkRounds} 个任务返工次数用尽仍未通过评审，已升级制作人。`);
     if (this.escalations) caveats.push(`超过阈值未答复的问题升级给制作人 ${this.escalations} 次。`);
     if (this.arbitrations) caveats.push(`制作人仲裁未答问题 ${this.arbitrations} 个，结论已写入黑板。`);
+    if (this.gitCommits.length) caveats.push(`已按约定提交 ${this.gitCommits.length} 次源码改动到 git。`);
+    if (this.gitSkipped.length) {
+      caveats.push(`有 ${this.gitSkipped.length} 个任务的源码改动未能提交 git，详见 state.git.skippedItems。`);
+    }
     if (this.remotePlanErrors) caveats.push(`服务端规划不可用 ${this.remotePlanErrors} 次，已回退本机 hermes 规划。`);
     if (this.recon && this.recon.candidates.length) {
       caveats.push(`现场侦察候选 ${this.recon.candidates.length} 条，未闭环的候选会留在后续轮次继续处理。`);
@@ -2064,6 +2130,12 @@ export class Orchestrator extends EventEmitter {
         wallBudgetSec: this.config.wallBudgetSec,
         maxConcurrentRolesPerRound: this.config.maxConcurrentRolesPerRound,
         roleCallMedianSec: Math.round(this.roleCallSec()),
+      },
+      git: {
+        committed: this.gitCommits.length,
+        skipped: this.gitSkipped.length,
+        commits: this.gitCommits.slice(-30),
+        skippedItems: this.gitSkipped.slice(-20),
       },
       recon: this.recon ? {
         scannedFiles: this.recon.scannedFiles,
