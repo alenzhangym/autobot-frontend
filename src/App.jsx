@@ -5706,7 +5706,11 @@ const handleDeleteSession = (id) => {
                   width: 320, flexShrink: 0,
                   borderLeft: '1px solid #2a2620',
                   background: '#0a0a0a',
-                  overflowY: 'auto'
+                  // 多角色开发：右栏变成「角色区 + 可拖拽分割线 + 消息泳道」的纵向分区，
+                  // 需要一列定高容器把剩余高度交给泳道；其他会话仍是整栏滚动。
+                  ...(isGameforgeSession
+                    ? { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden' }
+                    : { overflowY: 'auto' }),
                 }}>
                   {rightPanelInner}
                 </div>

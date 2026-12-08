@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Empty, Input, InputNumber, Modal, Spin, Tooltip, Typography, message } from 'antd'
 import { ReloadOutlined, SettingOutlined } from '@ant-design/icons'
 import { getLocalAgentBaseUrl } from '../auth'
@@ -56,6 +56,35 @@ export default function GameforgeRolesPanel({
   const [editing, setEditing] = useState(null)
   const [saving, setSaving] = useState(false)
   const [showMessages, setShowMessages] = useState(true)
+  // 角色区高度可拖拽调整：默认 360，拖动中间分隔线改变上下比例，泳道占剩余高度。
+  const [roleHeight, setRoleHeight] = useState(360)
+  const dragRef = useRef(null)
+  const panelRef = useRef(null)
+
+  const onDividerDown = (e) => {
+    e.preventDefault()
+    dragRef.current = { startY: e.clientY, startH: roleHeight }
+    e.currentTarget.setPointerCapture?.(e.pointerId)
+  }
+  const onDividerMove = (e) => {
+    if (!dragRef.current) return
+    const next = dragRef.current.startH + (e.clientY - dragRef.current.startY)
+    // 上限按面板自身可用高度算：留出标题栏、分割线、泳道标题与底部说明，泳道至少还剩一行多的高度。
+    const available = panelRef.current?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 900)
+    const max = Math.max(160, available - 200)
+    setRoleHeight(Math.max(140, Math.min(next, max)))
+  }
+  const onDividerUp = (e) => {
+    dragRef.current = null
+    e.currentTarget.releasePointerCapture?.(e.pointerId)
+  }
+
+  // 首次挂载按面板实际高度收敛默认值：短屏时不让角色区把泳道挤没。
+  useEffect(() => {
+    const h = panelRef.current?.clientHeight
+    if (!h) return
+    setRoleHeight((prev) => Math.max(140, Math.min(prev, Math.round(h * 0.55))))
+  }, [])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -188,9 +217,14 @@ export default function GameforgeRolesPanel({
   }
 
   return (
-    <div style={{ borderBottom: '1px solid #2a2620' }}>
+    <div ref={panelRef} style={{
+      borderBottom: '1px solid #2a2620',
+      display: 'flex', flexDirection: 'column',
+      // flex:1 让面板吃满右栏剩余高度；height:100% 兜住非 flex 容器（如移动端 Drawer）。
+      flex: 1, height: '100%', minHeight: 0,
+    }}>
       <div style={{
-        display: 'flex', alignItems: 'center', gap: 8,
+        display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0,
         padding: '10px 12px', borderBottom: '1px solid #1c1915',
       }}>
         <Text style={{ color: '#e8e2d6', fontSize: 12, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
@@ -215,7 +249,7 @@ export default function GameforgeRolesPanel({
         <div style={{ padding: 16 }}><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无角色" /></div>
       )}
 
-      <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+      <div style={{ height: roleHeight, overflowY: 'auto', flexShrink: 0 }}>
         {roles.map((role) => {
         const state = activity[role.id]?.status || 'idle'
         const meta = STATUS_META[state] || STATUS_META.idle
@@ -273,10 +307,28 @@ export default function GameforgeRolesPanel({
       })}
       </div>
 
+      {/* 可拖拽分割线：上下调整「角色列表 / 消息泳道」的高度比例。 */}
       <div
-        onClick={() => setShowMessages((prev) => !prev)}
+        role="separator"
+        aria-orientation="horizontal"
+        title="拖动调整角色与消息泳道的高度"
+        onPointerDown={onDividerDown}
+        onPointerMove={onDividerMove}
+        onPointerUp={onDividerUp}
+        onPointerCancel={onDividerUp}
         style={{
-          display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+          height: 7, flexShrink: 0, cursor: 'row-resize', touchAction: 'none',
+          background: '#141210', borderTop: '1px solid #2a2620', borderBottom: '1px solid #2a2620',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}
+      >
+        <div style={{ width: 36, height: 2, borderRadius: 1, background: '#3f3a33' }} />
+      </div>
+
+      <div
+        onClick={() => setShowMessages(v => !v)}
+        style={{
+          display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flexShrink: 0,
           padding: '8px 12px', borderTop: '1px solid #1c1915', background: '#141210',
         }}
       >
@@ -289,7 +341,7 @@ export default function GameforgeRolesPanel({
       </div>
 
       {showMessages && (
-        <div style={{ maxHeight: 320, overflowY: 'auto', padding: '4px 0 8px' }}>
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '4px 0 8px' }}>
           {rounds.length === 0 && (
             <div style={{ padding: '8px 12px', color: '#524d44', fontSize: 11 }}>暂无角色间消息</div>
           )}
@@ -327,7 +379,7 @@ export default function GameforgeRolesPanel({
         </div>
       )}
 
-      <div style={{ padding: '8px 12px', color: '#524d44', fontSize: 10.5, lineHeight: 1.6 }}>
+      <div style={{ padding: '8px 12px', color: '#524d44', fontSize: 10.5, lineHeight: 1.6, flexShrink: 0 }}>
         点击角色可调整名称、定位、温度与角色设定；保存后写入项目
         {' '}<span style={{ color: '#6f685c' }}>.gameforge/role-overrides.json</span>，下一次运行生效。
       </div>
