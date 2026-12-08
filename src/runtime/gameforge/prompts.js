@@ -13,11 +13,27 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 要求：
 - tasks 只分配给执行角色，不分配给自己。
 - 只为本轮确有交付的角色安排任务（优先 P0/P1）；本轮无事可做的角色不要硬凑任务，在 notes 里说明原因。
-- 任务必须来自「现场侦察候选清单」：用 candidates 填候选项 ID；清单为空时才可自由提出。
+- 任务来源优先级：① 未闭合任务修复；② 现场侦察候选；③ 开放式优化维度（见下方清单）。
+- 用 candidates 填侦察候选项 ID；引用优化维度时在 detail 里写「维度：性能/体验/…」并给出当前证据（文件+行号或指标）。
+- 即使候选清单已清空，只要初始目标/用户诉求还没被完全满足，也必须从优化维度派生任务，不要直接返回空数组。
 - deps 只能引用本轮其它任务，填任务序号（从 1 开始）或任务标题；没有依赖填 []。计划会直接下发执行，请把依赖顺序写清楚，不依赖用户逐轮确认。
 - 每个任务必须有可验证的验收标准；无法验证的任务不要派发。
 - 一个任务必须能被一个角色在一轮内完成，否则拆成有依赖关系的多个任务。
-- 如果没有新任务，tasks 返回空数组。`;
+- 只有在「初始目标已达成且所有优化维度都已评估为无需处理」时，tasks 才返回空数组。`;
+
+/**
+ * 开放式优化维度：现场侦察只能发现 TODO/空实现这类显式问题，
+ * 候选清空后制作人必须从这些维度继续派生任务，而不是把「没有候选」当成收口理由。
+ */
+export const OPTIMIZATION_DIMENSIONS = [
+  '性能：帧率/内存/加载耗时/接口延迟，给出当前指标与目标',
+  '交互体验：操作反馈、加载与空态、错误提示、可发现性',
+  '可测性：关键路径测试覆盖、回归门禁、可复现用例',
+  '代码质量：重复逻辑、过长函数、死代码、命名与分层',
+  '构建与启动：编译/构建耗时、启动时间、产物体积',
+  '错误处理与边界：异常路径、超时、并发与数据一致性',
+  '可维护性：配置化程度、文档与注释缺口、迁移成本',
+];
 
 export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 只输出如下 JSON：
@@ -77,6 +93,8 @@ export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
 }
 要求：
 - 是否续轮由你判断：初始目标已达成、剩余任务价值低、或继续只会重复劳动时，continue=false，并在 summary 写清收口理由（可以带未闭合任务收口）。
+- 收口必须对照「初始目标/用户诉求」给出达成证据（哪条诉求由哪个交付物/证据满足）；不得仅以「没有候选任务」或「任务清单已清空」作为收口理由。
+- 初始目标尚未达成、或用户明确要求继续优化时，continue=true，并至少从开放式优化维度里派生下一轮任务。
 - 需要继续时用 carry_over 明确下一轮任务；不要重复已通过的任务。
 - 轮次与剩余时间只是预算参考，不是硬性终点；每多跑一轮都要在 summary 说明新增价值。`;
 
@@ -105,7 +123,10 @@ ${roster}
 11. 关键 git 操作（init / commit / 分支变更）要在 evidence 里附命令与输出摘要，让评审可复核；日常只读查询（status/diff/log）不必逐条上报。`;
 }
 
-export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history, objective, recon }) {
+export function planUserPrompt({
+  round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history,
+  objective, recon, dimensions = OPTIMIZATION_DIMENSIONS,
+}) {
   const openText = (openTasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
     .join('\n') || '（无遗留任务）';
@@ -121,8 +142,11 @@ ${objectiveText}
 # 团队决策与约束
 ${blackboard}
 
-# 现场侦察候选清单（任务只能从这里选）
+# 现场侦察候选清单（优先从这里选；不足时用优化维度补充）
 ${recon || '（本轮未执行现场侦察）'}
+
+# 开放式优化维度（候选不足或目标未达成时，从这里派生任务）
+${(dimensions || []).map((item, idx) => `${idx + 1}. ${item}`).join('\n')}
 
 # 上一轮结论
 ${history || '（这是第一轮）'}
@@ -193,6 +217,9 @@ export function decideUserPrompt({
 
 # 初始目标
 ${objective || '（未提供额外目标，以计划目标为准）'}
+
+# 开放式优化维度（目标未达成时从这里派生下一轮任务）
+${OPTIMIZATION_DIMENSIONS.map((item, idx) => `${idx + 1}. ${item}`).join('\n')}
 
 # 进度概览
 ${progressLine}

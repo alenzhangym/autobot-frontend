@@ -3330,6 +3330,10 @@ function App() {
     setGameforgeResuming(true)
     try {
       const base = getLocalAgentBaseUrl()
+      // A：续跑要沿用用户最近的诉求，否则制作人拿不到「继续优化」这类目标，会按候选耗尽提前收口。
+      const lastUserText = [...messages].reverse()
+        .find((m) => m && m.role === 'user' && typeof m.content === 'string' && m.content.trim())
+      const objective = (lastUserText?.content || '').trim().slice(0, 2000)
       const res = await fetch(`${base}/api/gameforge/sessions/${encodeURIComponent(targetSessionId)}/resume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3337,6 +3341,7 @@ function App() {
           projectDir: workspaceDir,
           maxRounds: 3,
           title: '多角色开发（续跑）',
+          objective,
           backendHost: getBackendHost(),
           token: (() => { try { return localStorage.getItem('token') || '' } catch (e) { return '' } })(),
         }),
@@ -3346,7 +3351,8 @@ function App() {
       setGameforgeRun({ runId: data.runId, status: 'running' })
       setGameforgeStatus({ label: '续跑中', detail: `从 ${data.resumedFrom || '上次运行'} 的 backlog 继续` })
       setIsLoading(true)
-      appendGameforgeMessage('系统', `从上次运行的 backlog 续跑（run=${data.runId}）`)
+      appendGameforgeMessage('系统', `从上次运行的 backlog 续跑（run=${data.runId}）`
+        + (objective ? `\n沿用诉求：${objective.slice(0, 120)}` : '\n未找到最近诉求，按现有 backlog 继续'))
       subscribeGameforgeEvents(targetSessionId)
     } catch (e) {
       message.error(`续跑失败: ${e.message}`)
