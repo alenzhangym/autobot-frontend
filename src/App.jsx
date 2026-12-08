@@ -143,6 +143,14 @@ const { TextArea } = Input
 // 各占一个气泡会割裂阅读。这里识别这类短语，归入流程分组收敛为单行状态轨迹。
 // 集合刻意保守：只匹配精确短语（trim 后全等），带任何正文/摘要的内容都算真实消息。
 const STATUS_ONLY_PHRASES = new Set(['confirmed', '计划已生成', '✅ 操作已完成'])
+
+// 端侧斜杠命令：按会话通道登记。输入框只敲了 `/`（还没敲空格）时给候选，
+// 上/下选择、Tab 或回车补全，命令后自动补一个空格，接着写任务描述即可。
+const SLASH_COMMANDS = {
+  gameforge: [
+    { cmd: '/new', usage: '/new [任务]', desc: '开全新会话，不继承上一轮历史与角色记忆' },
+  ],
+}
 const isStatusOnlyAssistantMsg = (m) => {
   if (!m || m.role !== 'assistant') return false
   const content = typeof m.content === 'string' ? m.content.trim() : ''
@@ -1144,6 +1152,28 @@ function App() {
   // 形状: {key, label, text, category, color, icon, desc} | null
   const [selectedQuickAction, setSelectedQuickAction] = useState(null)
   const chatInputRef = useRef(null)
+  // 斜杠命令候选的当前选中项；输入变化时归零。
+  const [slashIndex, setSlashIndex] = useState(0)
+  // 当前通道支持的斜杠命令 + 正在敲命令名时的候选（`/` 开头且尚未出现空格）。
+  // 任务正文里出现的 `/`（如路径）不会命中，避免误弹。
+  const slashCommands = SLASH_COMMANDS[sessions.find(s => s.id === sessionId)?.channel || currentChannel] || []
+  const slashTyped = typeof input === 'string' ? input : ''
+  const slashMatches = (slashCommands.length && /^\/[a-zA-Z]*$/.test(slashTyped))
+    ? slashCommands.filter(c => c.cmd.startsWith(slashTyped.toLowerCase()))
+    : []
+  // 补全命令：命令后补空格，光标落到末尾，直接接着写任务描述。
+  const completeSlash = (command) => {
+    if (!command) return
+    const next = `${command.cmd} `
+    setInput(next)
+    setSlashIndex(0)
+    requestAnimationFrame(() => {
+      const ta = chatInputRef.current?.resizableTextArea?.textArea
+      if (!ta) return
+      ta.focus()
+      ta.setSelectionRange(next.length, next.length)
+    })
+  }
 
   // Mobile: auto-close sidebar drawer when session changes (covers startNewSession + loadSession)
   useEffect(() => {
@@ -5345,11 +5375,40 @@ const handleDeleteSession = (id) => {
                     <div style={{
                       background: '#161613', borderRadius: 4, border: '1px solid #2a2620',
                       padding: '10px 14px', display: 'flex', alignItems: 'flex-end', gap: 8,
+                      position: 'relative',
                       transition: 'border-color 0.2s, box-shadow 0.2s'
                     }}
                       onFocus={e => { e.currentTarget.style.borderColor = '#d4a574'; e.currentTarget.style.boxShadow = '0 0 0 3px rgba(212, 165, 116, 0.12)' }}
                       onBlur={e => { e.currentTarget.style.borderColor = '#2a2620'; e.currentTarget.style.boxShadow = 'none' }}
                     >
+                      {/* 斜杠命令候选：浮在输入框上方，鼠标点选或 Tab/回车补全。 */}
+                      {slashMatches.length > 0 && (
+                        <div style={{
+                          position: 'absolute', left: 0, right: 0, bottom: '100%', marginBottom: 6,
+                          background: '#141210', border: '1px solid #2a2620', borderRadius: 4,
+                          boxShadow: '0 8px 24px rgba(0,0,0,0.5)', overflow: 'hidden', zIndex: 30,
+                        }}>
+                          {slashMatches.map((command, index) => (
+                            <div
+                              key={command.cmd}
+                              onMouseDown={e => { e.preventDefault(); completeSlash(command) }}
+                              onMouseEnter={() => setSlashIndex(index)}
+                              style={{
+                                display: 'flex', alignItems: 'baseline', gap: 8, padding: '7px 10px',
+                                cursor: 'pointer', background: index === Math.min(slashIndex, slashMatches.length - 1) ? '#1c1915' : 'transparent',
+                              }}
+                            >
+                              <span style={{ color: '#d4a574', fontSize: 12, fontFamily: "'JetBrains Mono', monospace" }}>{command.cmd}</span>
+                              <span style={{ color: '#6f685c', fontSize: 11 }}>{command.usage}</span>
+                              <span style={{ flex: 1 }} />
+                              <span style={{ color: '#524d44', fontSize: 10.5 }}>{command.desc}</span>
+                            </div>
+                          ))}
+                          <div style={{ padding: '4px 10px', borderTop: '1px solid #201d19', color: '#524d44', fontSize: 10.5 }}>
+                            ↑↓ 选择 · Tab/Enter 补全
+                          </div>
+                        </div>
+                      )}
                       <Tooltip title="Attach image or document">
                         <Button type="text" icon={<PaperClipOutlined />}
                           onClick={() => fileInputRef.current?.click()}
@@ -5422,11 +5481,31 @@ const handleDeleteSession = (id) => {
                         value={input}
                         onChange={e => {
                           setInput(e.target.value)
+                          setSlashIndex(0)
                           setPasteTableInfo(detectPastedTable(e.target.value))
                         }}
                         onCompositionStart={() => { window.__imeComposing = true }}
                         onCompositionEnd={() => { window.__imeComposing = false }}
                         onKeyDown={e => {
+                          // 命令候选打开时先接管按键：Tab/回车补全，上下键切换，不误发消息。
+                          if (slashMatches.length > 0) {
+                            const active = Math.min(slashIndex, slashMatches.length - 1)
+                            if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                              e.preventDefault()
+                              completeSlash(slashMatches[active])
+                              return
+                            }
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault()
+                              setSlashIndex((active + 1) % slashMatches.length)
+                              return
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault()
+                              setSlashIndex((active - 1 + slashMatches.length) % slashMatches.length)
+                              return
+                            }
+                          }
                           if (e.key === 'Enter' && !e.shiftKey) {
                             if (window.__imeComposing || e.nativeEvent.isComposing) return
                             e.preventDefault()
