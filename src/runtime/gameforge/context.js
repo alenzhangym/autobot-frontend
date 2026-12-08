@@ -110,10 +110,12 @@ export class RoleContextStore {
 export class ContextBuilder {
   static SECTION_CAPS = {
     task: 4000, inbox: 7000, blackboard: 6000, history: 4000,
-    artifacts: 2500, project: 9000, files: 9000,
+    artifacts: 2500, project: 9000, files: 9000, upstream: 3200,
   };
 
-  buildUserContext({ role, round, task, inbox, blackboard, roleState, projectBrief, extraFiles }) {
+  buildUserContext({
+    role, round, task, inbox, blackboard, roleState, projectBrief, extraFiles, upstream,
+  }) {
     const caps = ContextBuilder.SECTION_CAPS;
     const sections = [];
 
@@ -130,6 +132,10 @@ export class ContextBuilder {
     }
 
     sections.push(['收件箱', truncate(ContextBuilder.renderInbox(inbox), caps.inbox)]);
+    // 上游交付摘要：只给结构化结果的关键字段，不塞全文，避免上下文被上游正文淹没。
+    if (upstream && upstream.length) {
+      sections.push(['上游交付摘要', truncate(ContextBuilder.renderUpstream(upstream), caps.upstream)]);
+    }
     sections.push(['团队决策与约束', blackboard.digest(caps.blackboard)]);
     sections.push(['历史轮次记忆', ContextBuilder.renderHistory(roleState, caps.history)]);
     const ownArtifacts = (roleState.artifacts || []).slice(-12);
@@ -154,6 +160,23 @@ export class ContextBuilder {
       const reply = msg.requiresReply ? ' [需回复]' : '';
       const about = msg.about && msg.about.taskId ? ` {任务 ${msg.about.taskId}}` : '';
       return `- ${msg.seq != null ? `#${msg.seq} ` : ''}[${msg.type}] ${msg.sender}->${(msg.recipients || []).join(',')} ${msg.subject}${reply}${about}\n  ${msg.body}\n  thread=${msg.thread || msg.id}`;
+    }).join('\n');
+  }
+
+  /** 上游结果摘要：任务ID / 状态 / 摘要 / 变更文件 / 待确认，供下游直接据此推进。 */
+  static renderUpstream(items) {
+    return items.map((item) => {
+      const head = `- ${item.taskId}「${item.taskTitle || ''}」状态 ${item.status || 'unknown'} · 负责人 ${item.role || '-'}`;
+      const lines = [head];
+      if (item.summary) lines.push(`  摘要：${item.summary}`);
+      if (item.changes && item.changes.length) {
+        lines.push(`  变更：${item.changes.slice(0, 12).join('、')}`);
+      }
+      if (item.openQuestions && item.openQuestions.length) {
+        lines.push(`  待确认：${item.openQuestions.slice(0, 6).join('；')}`);
+      }
+      if (item.resultPath) lines.push(`  结果文件：${item.resultPath}`);
+      return lines.join('\n');
     }).join('\n');
   }
 

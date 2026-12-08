@@ -116,6 +116,35 @@ export class MessageBus {
     });
   }
 
+  /**
+   * 跨轮/续跑恢复：把 messages.jsonl 里的历史消息装回内存。
+   *
+   * 只重建消息索引、去重键与未答问题；邮箱只放回「仍未回答的问题」，
+   * 避免把上一轮已处理的 task/handoff 重新投递，导致同一件事被再做一遍。
+   */
+  restore(messages) {
+    let restored = 0;
+    for (const msg of messages || []) {
+      if (!msg || !msg.id || this.messages.has(msg.id)) continue;
+      this.messages.set(msg.id, msg);
+      restored += 1;
+      this.seq = Math.max(this.seq, Number(msg.seq) || 0);
+      const round = Number(msg.round) || 0;
+      this.roundCounts.set(round, (this.roundCounts.get(round) || 0) + 1);
+      if (msg.dedupeKey) this.dedupe.set(msg.dedupeKey, msg.id);
+      if (msg.type === 'question' && msg.requiresReply) this.questions.set(msg.id, msg);
+      if (msg.type === 'answer') this.resolveQuestion(msg);
+    }
+    for (const question of this.questions.values()) {
+      if (this.isAnswered(question.id)) continue;
+      for (const role of question.recipients || []) {
+        if (!this.mailboxes.has(role)) this.mailboxes.set(role, []);
+        this.mailboxes.get(role).push(question.id);
+      }
+    }
+    return restored;
+  }
+
   /** 取走该角色邮箱中的新消息，并附带尚未回答的历史问题。 */
   collect(roleId) {
     const ids = this.mailboxes.get(roleId) || [];

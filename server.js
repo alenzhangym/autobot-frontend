@@ -2751,6 +2751,32 @@ app.post('/api/gameforge/sessions/:id/stop', (req, res) => {
   res.json(result);
 });
 
+// P3-2 续跑：复用该项目最近一次运行的 run 目录，从 backlog 接着跑。
+app.post('/api/gameforge/sessions/:id/resume', (req, res) => {
+  const body = req.body || {};
+  const projectDir = typeof body.projectDir === 'string' ? body.projectDir.trim() : '';
+  if (!projectDir) return res.status(400).json({ error: 'projectDir is required' });
+  if (!fs.existsSync(projectDir)) return res.status(400).json({ error: `目录不存在: ${projectDir}` });
+  try {
+    const result = gameForgeManager.resume({
+      sessionId: req.params.id,
+      projectDir,
+      maxRounds: Math.min(Math.max(Number(body.maxRounds) || 3, 1), 10),
+      objective: typeof body.objective === 'string' ? body.objective : '',
+      title: typeof body.title === 'string' ? body.title : '',
+      hermes: gameForgeHermesConfig(body),
+      backend: { host: body.backendHost, token: body.token },
+      plannerMode: body.plannerMode || process.env.AUTOBOT_GAMEFORGE_PLANNER || 'local',
+    });
+    if (result.error) return res.status(409).json(result);
+    console.log(`[GameForge] resumed run=${result.runId} session=${req.params.id}`);
+    return res.json({ status: 'success', ...result });
+  } catch (err) {
+    console.error('[GameForge] resume failed:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // 提供 React 编译后的静态文件服务
 // BUT only for GET requests, not for POST API routes!
 app.use((req, res, next) => {

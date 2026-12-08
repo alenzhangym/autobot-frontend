@@ -1073,7 +1073,10 @@ function App() {
   const [gameforgeRoles, setGameforgeRoles] = useState([])
   // 右侧角色面板的实时状态：roleId → { status, text, round }
   const [gameforgeRoleActivity, setGameforgeRoleActivity] = useState({})
+  // P1-3: 角色间结构化消息（消息泳道只展示信封，正文留在 run 目录）
+  const [gameforgeMessages, setGameforgeMessages] = useState([])
   const [gameforgePlanSubmitting, setGameforgePlanSubmitting] = useState(false)
+  const [gameforgeResuming, setGameforgeResuming] = useState(false)
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [showWsPicker, setShowWsPicker] = useState(false)
   // 2026-12-04: 代码任务不满足"本机前端 + 本地代理"时的说明弹窗；null = 关闭。
@@ -2978,6 +2981,7 @@ function App() {
       if (event.type === 'run.started') {
         setGameforgeRoles(Array.isArray(event.roles) ? event.roles : [])
         setGameforgeRoleActivity({})
+        setGameforgeMessages([])
         setGameforgeLogs([])
         setGameforgeCalls([])
         gameforgeSessionSeenRef.current = new Set()
@@ -3090,6 +3094,56 @@ function App() {
             round: event.round,
           },
         }))
+      } else if (event.type === 'bus.message' && event.message) {
+        // P1-3: 角色间结构化消息信封，右侧「消息泳道」按轮次展示谁交给谁。
+        const msg = event.message
+        setGameforgeMessages(prev => [...prev, {
+          id: msg.id,
+          round: msg.round,
+          seq: msg.seq,
+          from: msg.sender,
+          to: msg.recipients || [],
+          type: msg.type,
+          subject: msg.subject || '',
+          taskId: (msg.about && msg.about.taskId) || '',
+          requiresReply: Boolean(msg.requiresReply),
+          replyTo: msg.replyTo || '',
+          thread: msg.thread || '',
+        }].slice(-400))
+      } else if (event.type === 'result.submitted') {
+        // 结构化结果落盘：消息泳道里给一条「结果」记录，点不开全文也能看到状态与自检问题。
+        setGameforgeMessages(prev => [...prev, {
+          id: `result-${event.taskId}-r${event.round}`,
+          round: event.round,
+          seq: null,
+          from: event.role,
+          to: [],
+          type: 'result',
+          subject: `${event.taskId} 交付 · ${event.status}${(event.problems || []).length ? '（自检未通过）' : ''}`,
+          taskId: event.taskId,
+        }].slice(-400))
+      } else if (event.type === 'escalation') {
+        // P2-1: 问题超时升级给制作人。
+        setGameforgeMessages(prev => [...prev, {
+          id: `escalation-${event.questionId}-r${event.round}`,
+          round: event.round,
+          seq: null,
+          from: event.from,
+          to: ['producer'],
+          type: 'escalation',
+          subject: `升级：${event.subject}`,
+        }].slice(-400))
+      } else if (event.type === 'arbitration') {
+        // P2-2: 制作人仲裁，结论写进黑板。
+        setGameforgeMessages(prev => [...prev, {
+          id: `arbitration-${event.questionId}-r${event.round}`,
+          round: event.round,
+          seq: null,
+          from: 'producer',
+          to: [],
+          type: 'decision',
+          subject: `裁决：${event.subject}`,
+        }].slice(-400))
       } else if (event.type === 'error') {
         appendGameforgeMessage('GameForge', event.message || '运行异常')
         if (event.fatal) {
@@ -3260,6 +3314,44 @@ function App() {
       message.error(`计划确认失败: ${e.message}`)
     } finally {
       setGameforgePlanSubmitting(false)
+    }
+  }
+
+  /**
+   * P3-2：从上次运行的 backlog 续跑。端侧复用上次 run 目录，
+   * 未闭合任务、历史结果与消息都在，不需要重新侦察一遍项目。
+   */
+  const resumeGameforgeRun = async (targetSessionId = sessionId) => {
+    if (!targetSessionId || gameforgeResuming) return
+    if (!workspaceDir) {
+      message.warning('缺少项目目录，无法续跑')
+      return
+    }
+    setGameforgeResuming(true)
+    try {
+      const base = getLocalAgentBaseUrl()
+      const res = await fetch(`${base}/api/gameforge/sessions/${encodeURIComponent(targetSessionId)}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectDir: workspaceDir,
+          maxRounds: 3,
+          title: '多角色开发（续跑）',
+          backendHost: getBackendHost(),
+          token: (() => { try { return localStorage.getItem('token') || '' } catch (e) { return '' } })(),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || '续跑启动失败')
+      setGameforgeRun({ runId: data.runId, status: 'running' })
+      setGameforgeStatus({ label: '续跑中', detail: `从 ${data.resumedFrom || '上次运行'} 的 backlog 继续` })
+      setIsLoading(true)
+      appendGameforgeMessage('系统', `从上次运行的 backlog 续跑（run=${data.runId}）`)
+      subscribeGameforgeEvents(targetSessionId)
+    } catch (e) {
+      message.error(`续跑失败: ${e.message}`)
+    } finally {
+      setGameforgeResuming(false)
     }
   }
 
@@ -5321,6 +5413,9 @@ const handleDeleteSession = (id) => {
                     workspaceDir={workspaceDir}
                     liveRoles={gameforgeRoles}
                     activity={gameforgeRoleActivity}
+                    messages={gameforgeMessages}
+                    resuming={gameforgeResuming}
+                    onResume={() => resumeGameforgeRun(sessionId)}
                   />
                 ) : (
                   <>

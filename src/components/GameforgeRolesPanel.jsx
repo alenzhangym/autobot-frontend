@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react'
-import { Button, Empty, Input, InputNumber, Modal, Spin, Typography, message } from 'antd'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { Button, Empty, Input, InputNumber, Modal, Spin, Tooltip, Typography, message } from 'antd'
 import { ReloadOutlined, SettingOutlined } from '@ant-design/icons'
 import { getLocalAgentBaseUrl } from '../auth'
 
@@ -15,25 +15,46 @@ const STATUS_META = {
   idle: { label: '空闲', color: '#524d44' },
 }
 
+// 消息类型配色：泳道里一眼分清「派单 / 交付 / 评审 / 返工 / 提问」。
+const TYPE_META = {
+  task: { label: '派单', color: '#d4a574' },
+  result: { label: '交付', color: '#6fbf73' },
+  verdict: { label: '评审', color: '#c9a227' },
+  rework: { label: '返工', color: '#e06c75' },
+  handoff: { label: '交接', color: '#7aa2f7' },
+  question: { label: '提问', color: '#c678dd' },
+  answer: { label: '答复', color: '#56b6c2' },
+  decision: { label: '决策', color: '#6fbf73' },
+  escalation: { label: '升级', color: '#e06c75' },
+  proposal: { label: '提议', color: '#8a8378' },
+  review: { label: '复核', color: '#c9a227' },
+  status: { label: '状态', color: '#8a8378' },
+  ack: { label: '回执', color: '#524d44' },
+}
+
 const labelStyle = { fontSize: 11, color: '#8a8378', marginBottom: 4, letterSpacing: '0.04em' }
 
 /**
  * GameforgeRolesPanel — 多角色开发右侧角色列表（2026-12-07）。
  *
  * 原右侧栏是「事件溯源/步骤流」，在多角色开发场景里信息密度太低：用户真正要看的是
- * 有哪些角色、谁在执行、以及点进去调整角色设定。这里只做三件事：
+ * 有哪些角色、谁在执行、以及点进去调整角色设定。这里做四件事：
  * 1) 列出角色包里的角色（名称/定位/职责摘要）与实时状态；
- * 2) 点击角色打开设定弹窗，可改名称、定位、温度、角色设定（章程）与交付物；
- * 3) 设定保存为项目级覆盖 <project>/.gameforge/role-overrides.json，下一次运行生效。
+ * 2) 每张角色卡显示上游是谁、在等谁、交给谁（由结构化消息推导）；
+ * 3) 消息泳道：按轮次展示角色之间的信封（派单/交付/评审/返工/提问/裁决）；
+ * 4) 点击角色打开设定弹窗，可改名称、定位、温度、角色设定（章程）与交付物。
  *
  * Fail-open：sidecar 拿不到角色包时，回退用 run.started 事件带来的角色摘要，只读展示。
  */
-export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], activity = {} }) {
+export default function GameforgeRolesPanel({
+  workspaceDir, liveRoles = [], activity = {}, messages = [], onResume, resuming = false,
+}) {
   const [roles, setRoles] = useState([])
   const [packName, setPackName] = useState('')
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [showMessages, setShowMessages] = useState(true)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -56,6 +77,69 @@ export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], acti
   }, [workspaceDir, liveRoles])
 
   useEffect(() => { load() }, [load])
+
+  const roleNames = useMemo(() => {
+    const map = {}
+    for (const role of roles) map[role.id] = role.name || role.id
+    for (const role of liveRoles) if (!map[role.id]) map[role.id] = role.name || role.id
+    return map
+  }, [roles, liveRoles])
+
+  const nameOf = useCallback((id) => roleNames[id] || id || '?', [roleNames])
+
+  /**
+   * 角色关系推导：只看信封，不解析正文。
+   * - upstream：最近一次「谁把任务/交接/返工/评审交给我」
+   * - downstream：最近一次「我把交付/交接/提问/决策交给谁」
+   * - waiting：还在等我回答的问题数
+   */
+  const roleLinks = useMemo(() => {
+    const links = {}
+    const answered = new Set()
+    for (const msg of messages) {
+      if ((msg.type === 'answer' || msg.type === 'decision') && msg.from) {
+        if (msg.thread) answered.add(msg.thread)
+      }
+    }
+    for (const msg of messages) {
+      const from = msg.from || ''
+      const to = Array.isArray(msg.to) ? msg.to : []
+      if (from === 'producer' && (msg.type === 'task' || msg.type === 'handoff')) {
+        for (const target of to) {
+          links[target] = { ...(links[target] || {}), upstream: from }
+        }
+      }
+      for (const target of to) {
+        if (['handoff', 'rework', 'verdict'].includes(msg.type)) {
+          links[target] = { ...(links[target] || {}), upstream: from }
+        }
+      }
+      if (['result', 'handoff', 'question', 'decision'].includes(msg.type)) {
+        const current = links[from] || {}
+        const downstream = to.length ? to : current.downstream || []
+        links[from] = { ...current, downstream }
+      }
+    }
+    for (const msg of messages) {
+      if (msg.type !== 'question' || !msg.requiresReply) continue
+      if (answered.has(msg.id)) continue
+      for (const target of Array.isArray(msg.to) ? msg.to : []) {
+        links[target] = { ...(links[target] || {}), waiting: ((links[target] || {}).waiting || 0) + 1 }
+      }
+    }
+    return links
+  }, [messages])
+
+  // 泳道按轮次分组，保持最近轮次在最后，便于从上往下读「这一轮谁交给了谁」。
+  const rounds = useMemo(() => {
+    const grouped = new Map()
+    for (const msg of messages) {
+      const round = Number(msg.round) || 0
+      if (!grouped.has(round)) grouped.set(round, [])
+      grouped.get(round).push(msg)
+    }
+    return [...grouped.entries()].sort((a, b) => a[0] - b[0])
+  }, [messages])
 
   const openRole = (role) => {
     setEditing({
@@ -113,6 +197,13 @@ export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], acti
         </Text>
         {packName && <Text style={{ color: '#524d44', fontSize: 11 }}>{packName}</Text>}
         <span style={{ flex: 1 }} />
+        {onResume && (
+          <Tooltip title="复用上次运行的 backlog 与结果，从下一轮继续">
+            <Button size="small" type="text" loading={resuming} onClick={onResume} style={{ fontSize: 11 }}>
+              续跑
+            </Button>
+          </Tooltip>
+        )}
         <Button size="small" type="text" icon={<ReloadOutlined />} onClick={load} loading={loading} />
       </div>
 
@@ -127,6 +218,10 @@ export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], acti
         const state = activity[role.id]?.status || 'idle'
         const meta = STATUS_META[state] || STATUS_META.idle
         const hint = activity[role.id]?.text || ''
+        const links = roleLinks[role.id] || {}
+        const upstream = (links.upstream && links.upstream !== role.id) ? nameOf(links.upstream) : ''
+        const downstream = (links.downstream || []).filter((id) => id !== role.id).map(nameOf)
+        const waiting = links.waiting || 0
         return (
           <div
             key={role.id}
@@ -153,6 +248,14 @@ export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], acti
               <div style={{ fontSize: 11, color: '#8a8378', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {role.title || role.id}
               </div>
+              {(upstream || downstream.length || waiting > 0) && (
+                <div style={{ fontSize: 10.5, color: '#6f685c', marginTop: 2, lineHeight: 1.5 }}>
+                  {upstream && <span>上游 {upstream}</span>}
+                  {upstream && downstream.length ? <span style={{ color: '#3f3a33' }}> · </span> : null}
+                  {downstream.length ? <span>交给 {downstream.join('、')}</span> : null}
+                  {waiting > 0 ? <span style={{ color: '#c678dd' }}>{` · 在等 ${waiting} 个答复`}</span> : null}
+                </div>
+              )}
               {hint && (
                 <div style={{
                   fontSize: 11, color: '#5f594f', marginTop: 2,
@@ -166,6 +269,60 @@ export default function GameforgeRolesPanel({ workspaceDir, liveRoles = [], acti
           </div>
         )
       })}
+
+      <div
+        onClick={() => setShowMessages((prev) => !prev)}
+        style={{
+          display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+          padding: '8px 12px', borderTop: '1px solid #1c1915', background: '#141210',
+        }}
+      >
+        <Text style={{ color: '#e8e2d6', fontSize: 12, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+          消息泳道
+        </Text>
+        <Text style={{ color: '#524d44', fontSize: 11 }}>{messages.length} 条</Text>
+        <span style={{ flex: 1 }} />
+        <Text style={{ color: '#524d44', fontSize: 11 }}>{showMessages ? '收起' : '展开'}</Text>
+      </div>
+
+      {showMessages && (
+        <div style={{ maxHeight: 320, overflowY: 'auto', padding: '4px 0 8px' }}>
+          {rounds.length === 0 && (
+            <div style={{ padding: '8px 12px', color: '#524d44', fontSize: 11 }}>暂无角色间消息</div>
+          )}
+          {rounds.map(([round, items]) => (
+            <div key={`r-${round}`}>
+              <div style={{ padding: '4px 12px', color: '#6f685c', fontSize: 10.5, letterSpacing: '0.06em' }}>
+                第{round}轮
+              </div>
+              {items.map((msg) => {
+                const typeMeta = TYPE_META[msg.type] || TYPE_META.status
+                const to = (msg.to || []).map(nameOf).join('、')
+                return (
+                  <div
+                    key={msg.id}
+                    style={{ display: 'flex', alignItems: 'baseline', gap: 6, padding: '2px 12px' }}
+                  >
+                    <span style={{ fontSize: 10, color: '#3f3a33', minWidth: 26 }}>
+                      {msg.seq != null ? `#${msg.seq}` : '·'}
+                    </span>
+                    <span style={{ fontSize: 10, color: typeMeta.color, minWidth: 28 }}>[{typeMeta.label}]</span>
+                    <span style={{ fontSize: 10.5, color: '#8a8378', flexShrink: 0 }}>
+                      {nameOf(msg.from)}{to ? ` → ${to}` : ''}
+                    </span>
+                    <span style={{
+                      fontSize: 10.5, color: msg.requiresReply ? '#c678dd' : '#5f594f',
+                      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    }}>
+                      {msg.subject}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div style={{ padding: '8px 12px', color: '#524d44', fontSize: 10.5, lineHeight: 1.6 }}>
         点击角色可调整名称、定位、温度与角色设定；保存后写入项目

@@ -5,6 +5,7 @@
  * SSE 订阅者，也做一份有界回放缓冲，页面刷新后重新订阅仍能看到本轮进度。
  */
 
+import fs from 'fs';
 import path from 'path';
 import { Orchestrator } from './orchestrator.js';
 
@@ -20,6 +21,7 @@ export class GameForgeManager {
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
     requirePlanApproval = false, autoApprove = false, plannerMode = 'local', title = '',
     maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
+    runId: fixedRunId = '', resumeRunDir = '',
   }) {
     if (!sessionId) throw new Error('sessionId is required');
     if (!projectDir) throw new Error('projectDir is required');
@@ -29,7 +31,7 @@ export class GameForgeManager {
     }
 
     const normalizedBackend = normalizeBackend(backend);
-    const runId = `gf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const runId = fixedRunId || `gf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const orchestrator = new Orchestrator({
       project: projectDir,
       outRoot: path.join(projectDir, '.gameforge'),
@@ -43,6 +45,8 @@ export class GameForgeManager {
       maxTasksPerRound,
       maxRoleCallsPerRound,
       maxCallsPerRolePerRound,
+      // P3-2：续跑时复用上次 run 目录，backlog/results/contexts 直接接上。
+      resumeRunDir,
       // P1-2：仅在 plannerMode=server/auto 时使用；local 不依赖服务端。
       remotePlanner: normalizedBackend,
     });
@@ -86,6 +90,48 @@ export class GameForgeManager {
       });
 
     return { runId, sessionId, project: projectDir, maxRounds };
+  }
+
+  /**
+   * P3-2 续跑：在项目 .gameforge/runs 下找最近一次有 run.json 的运行，
+   * 复用同一 run 目录接着跑，backlog 里的未闭合任务与历史结果都会恢复。
+   */
+  resume({
+    sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
+    plannerMode = 'local', title = '',
+  } = {}) {
+    if (!sessionId) return { error: 'sessionId is required' };
+    if (!projectDir) return { error: 'projectDir is required' };
+    const runsRoot = path.join(projectDir, '.gameforge', 'runs');
+    let latest = '';
+    let latestAt = 0;
+    try {
+      for (const name of fs.readdirSync(runsRoot)) {
+        const stateFile = path.join(runsRoot, name, 'run.json');
+        if (!fs.existsSync(stateFile)) continue;
+        const stat = fs.statSync(stateFile);
+        if (stat.mtimeMs > latestAt) {
+          latestAt = stat.mtimeMs;
+          latest = name;
+        }
+      }
+    } catch (err) {
+      return { error: `无法读取历史运行目录: ${err.message}` };
+    }
+    if (!latest) return { error: '没有可续跑的历史运行' };
+    const resumed = this.start({
+      sessionId,
+      projectDir,
+      maxRounds,
+      objective,
+      hermes,
+      backend,
+      plannerMode,
+      title,
+      runId: latest,
+      resumeRunDir: path.join(runsRoot, latest),
+    });
+    return { ...resumed, resumedFrom: latest };
   }
 
   /**

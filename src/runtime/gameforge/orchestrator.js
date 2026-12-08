@@ -8,6 +8,7 @@
 
 import { EventEmitter } from 'events';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { MessageBus } from './bus.js';
 import { Blackboard, ContextBuilder, RoleContextStore } from './context.js';
@@ -52,6 +53,12 @@ export class Orchestrator extends EventEmitter {
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
       requirePlanApproval: false,
       planApprovalTimeoutSec: 1800,
+      // P1-1 返工闭环：同一任务被评审退回的次数上限，超过即升级给制作人。
+      maxReworkAttempts: 2,
+      // P2-1 提问升级：未回答超过 N 轮就升级给制作人仲裁。
+      questionEscalateRounds: 2,
+      // P3-2 续跑：传入上次 run 目录即从 backlog 接着跑（追加到同一 run 目录）。
+      resumeRunDir: '',
       // 规划来源：local=本机 hermes 的制作人角色直接规划（默认）；
       // auto/server=优先服务端 LLM，失败回退本机 planning。
       plannerMode: 'local',
@@ -110,6 +117,14 @@ export class Orchestrator extends EventEmitter {
       });
     };
     this.tasks = new Map();
+    // 续跑：baseRound 之前是上次运行已完成的轮次，本轮从 baseRound+1 开始，新预算按轮数追加。
+    this.baseRound = 0;
+    this.roundLimit = Math.max(1, Number(this.config.maxRounds) || 3);
+    this.resumedFrom = '';
+    this.resumeMessages = 0;
+    this.reworkRounds = 0;
+    this.escalations = 0;
+    this.arbitrations = 0;
     this.profile = {};
     this.recon = null;
     this.projectBrief = '';
@@ -189,6 +204,9 @@ export class Orchestrator extends EventEmitter {
     this.blackboard.add('fact', '项目技术栈', (this.profile.stacks || []).join('、') || '未识别', 'system', 0);
     this.blackboard.add('constraint', '源码可改', '允许直接修改项目源码；每处改动必须附构建/测试/命令证据，说明性产物写入 run 目录', 'system', 0);
 
+    // P3-2 续跑：在广播 run.started 之前恢复上次的 backlog 与消息。
+    if (this.config.resumeRunDir) this.restoreFromResume();
+
     this.emitEvent({
       type: 'run.started',
       runId: this.runId,
@@ -203,6 +221,9 @@ export class Orchestrator extends EventEmitter {
       runDir: this.runDir,
       plannerMode: this.config.plannerMode,
       requirePlanApproval: Boolean(this.config.requirePlanApproval),
+      resumedFrom: this.resumedFrom,
+      baseRound: this.baseRound,
+      roundLimit: this.roundLimit,
     });
 
     try {
@@ -225,7 +246,7 @@ export class Orchestrator extends EventEmitter {
       });
 
       await this.hermes.start();
-      for (let round = 1; round <= this.config.maxRounds; round += 1) {
+      for (let round = this.baseRound + 1; round <= this.roundLimit; round += 1) {
         this.round = round;
         if (this.stopRequested) {
           this.status = 'stopped';
@@ -330,6 +351,63 @@ export class Orchestrator extends EventEmitter {
     const state = this.finalizeRun();
     this.emitEvent({ type: 'run.finished', state });
     return state;
+  }
+
+  /**
+   * P3-2 续跑：把上次运行的 backlog / 消息 / 黑板 / 轮次恢复进当前实例。
+   * 续跑复用同一 run 目录，因此 results/ 与 contexts/ 原样可用，角色不需要重新认识项目。
+   */
+  restoreFromResume() {
+    const backlog = this.store.readJson('backlog.json');
+    const items = backlog && Array.isArray(backlog.tasks) ? backlog.tasks : [];
+    for (const item of items) {
+      if (!item || !item.id) continue;
+      const task = {
+        id: item.id,
+        title: item.title || '',
+        owner: item.owner || '',
+        detail: item.detail || '',
+        acceptance: item.acceptance || '',
+        priority: item.priority || 'P1',
+        deps: Array.isArray(item.deps) ? item.deps.slice() : [],
+        reconRefs: Array.isArray(item.reconRefs) ? item.reconRefs.slice() : [],
+        evidence: Array.isArray(item.evidence) ? item.evidence.slice() : [],
+        status: item.status || 'todo',
+        roundCreated: Number(item.roundCreated) || 0,
+        roundClosed: Number(item.roundClosed) || 0,
+        notes: Array.isArray(item.notes) ? item.notes.slice() : [],
+        artifacts: Array.isArray(item.artifacts) ? item.artifacts.slice() : [],
+        reworkCount: Number(item.reworkCount) || 0,
+        requester: item.requester || this.pack.planner,
+      };
+      // 上次中断时仍在执行中的任务重开为 todo，否则本轮会被当成已尝试而跳过。
+      if (task.status === 'in_progress') task.status = 'todo';
+      this.tasks.set(task.id, task);
+    }
+
+    const prev = this.store.readJson('run.json') || {};
+    this.rounds = Array.isArray(prev.rounds) ? prev.rounds.slice() : [];
+    this.artifacts = Array.isArray(prev.artifacts) ? prev.artifacts.slice() : [];
+    this.caveats = Array.isArray(prev.caveats) ? prev.caveats.slice() : [];
+    const lastRound = Math.max(
+      0,
+      ...this.rounds.map((r) => Number(r.round) || 0),
+      ...this.tasks.values().map((t) => Number(t.roundCreated) || 0),
+    );
+    this.baseRound = lastRound;
+    this.roundLimit = lastRound + Math.max(1, Number(this.config.maxRounds) || 3);
+
+    const board = this.store.readJson('blackboard.json');
+    if (board && Array.isArray(board.entries)) {
+      this.blackboard.entries = board.entries.slice();
+      this.blackboard.version = Number(board.version) || this.blackboard.entries.length;
+    }
+    this.resumeMessages = this.bus.restore(this.store.readMessages());
+    this.resumedFrom = path.basename(this.runDir);
+    this.log(
+      `续跑：恢复 ${this.tasks.size} 个任务、${this.resumeMessages} 条消息，`
+      + `从第 ${this.baseRound + 1} 轮继续，上限第 ${this.roundLimit} 轮`,
+    );
   }
 
   emitPhase(round, phase, label) {
@@ -764,6 +842,8 @@ export class Orchestrator extends EventEmitter {
    * 后者会让下游任务排在一堆无关角色的长调用后面白等。每轮每个任务最多尝试一次。
    */
   async runSchedule(round) {
+    // P2-1：先把超时未答的问题升级给制作人，让它们在本轮就有机会被处理。
+    this.escalateStaleQuestions(round);
     const handledQuestions = new Set();
     for (let guard = 0; guard < 200; guard += 1) {
       if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
@@ -837,6 +917,100 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  /**
+   * P2-1 提问升级：问题超过 N 轮仍未回答，就由原提问者升级给制作人。
+   * 升级消息沿用原问题 thread，制作人的答复会同时结束两端的问题，不再让提问者空等。
+   */
+  escalateStaleQuestions(round) {
+    const threshold = Math.max(1, Number(this.config.questionEscalateRounds) || 2);
+    const stale = this.bus.pendingQuestions().filter(
+      (q) => q.sender !== this.pack.planner
+        && round - (Number(q.round) || 0) >= threshold,
+    );
+    for (const question of stale) {
+      const sent = this.bus.send({
+        round,
+        sender: question.sender,
+        recipients: [this.pack.planner],
+        type: 'question',
+        subject: `升级：${question.subject}`,
+        body: `询问 ${(question.recipients || []).join('、')} 已 ${round - (question.round || 0)} 轮未答复：\n`
+          + `${question.body}\n请制作人裁决，或指定下一步由谁处理。`,
+        thread: question.id,
+        refs: [question.id],
+        payload: { question: question.subject || '未答复问题需要裁决' },
+        about: question.about || null,
+        dedupeKey: `${question.id}:escalate`,
+        priority: 'P0',
+        requiresReply: true,
+      });
+      if (!sent) continue;
+      this.escalations += 1;
+      this.roundCtx.caveats.push(`问题「${question.subject}」超过 ${threshold} 轮未答，已升级给制作人`);
+      this.emitEvent({
+        type: 'escalation',
+        round,
+        questionId: question.id,
+        subject: question.subject,
+        from: question.sender,
+        to: question.recipients || [],
+      });
+    }
+  }
+
+  /**
+   * P2-2 制作人仲裁：仍挂在待答列表里的问题，由制作人给出可执行的裁定，
+   * 写入黑板决策并发 decision 消息，避免同一问题在轮次之间无限悬空。
+   */
+  arbitrateQuestions(round) {
+    const pending = this.bus.pendingQuestions();
+    if (!pending.length) return;
+    // 与升级同轮生效：升级后制作人若仍未答复，本轮决策阶段直接裁定。
+    const threshold = Math.max(1, Number(this.config.questionEscalateRounds) || 2);
+    for (const question of pending) {
+      if (round - (Number(question.round) || 0) < threshold) continue;
+      const key = `仲裁：${String(question.subject || '').slice(0, 60)}`;
+      const value = `制作人裁定「${question.subject}」：先按当前约束推进，结论写入黑板，相关角色下一轮复核`
+        + `（提问 ${question.sender} → ${(question.recipients || []).join(',')}）`;
+      const added = this.blackboard.add('decision', key, value, this.pack.decider, round);
+      const recipients = [...new Set([question.sender, ...(question.recipients || [])])]
+        .filter((role) => role && role !== this.pack.decider);
+      if (recipients.length) {
+        this.bus.send({
+          round,
+          sender: this.pack.decider,
+          recipients,
+          type: 'decision',
+          subject: `裁决：${question.subject}`,
+          body: value,
+          thread: question.thread || question.id,
+          refs: [question.id],
+          payload: { continue: true, rationale: value },
+          about: question.about || null,
+          dedupeKey: `${question.id}:arbitrate:${round}`,
+          priority: 'P1',
+        });
+      }
+      // 已裁定即移出待答列表；它的升级副本一并关闭，避免同一问题反复触发升级。
+      for (const [qid, item] of [...this.bus.questions]) {
+        if (qid === question.id
+          || item.thread === question.id
+          || (item.refs || []).includes(question.id)) {
+          this.bus.questions.delete(qid);
+        }
+      }
+      this.arbitrations += 1;
+      this.roundCtx.caveats.push(`制作人仲裁问题「${question.subject}」${added ? '并写入黑板决策' : ''}`);
+      this.emitEvent({
+        type: 'arbitration',
+        round,
+        questionId: question.id,
+        subject: question.subject,
+        decision: value,
+      });
+    }
+  }
+
   /** 依赖里出现失败/阻塞任务时，把下游任务一并标记阻塞。 */
   markDependencyBlocked(round) {
     const all = [...this.tasks.values()];
@@ -888,6 +1062,8 @@ export class Orchestrator extends EventEmitter {
     if (!this.consumeRoleBudget(round, roleId)) return;
     if (task) task.status = 'in_progress';
     const roleState = this.contextStore.load(roleId);
+    // P1-2：把前置任务的结构化结果摘要喂给下游角色，避免它们重复猜测上游做了什么。
+    const upstream = task ? this.loadUpstreamResults(task) : [];
     const contextText = this.contextBuilder.buildUserContext({
       role,
       round,
@@ -896,6 +1072,7 @@ export class Orchestrator extends EventEmitter {
       blackboard: this.blackboard,
       roleState,
       projectBrief: this.projectBrief,
+      upstream,
     });
     const system = prompts.systemPrompt(role, this.pack.charter(roleId), this.pack.roleIds);
     const user = prompts.roleUserPrompt({ contextText, role, task });
@@ -1171,6 +1348,46 @@ export class Orchestrator extends EventEmitter {
     return candidates[0];
   }
 
+  /**
+   * P1-2：读取前置任务最新一轮的结构化结果（results/<taskId>-r<round>.json）。
+   * 只取摘要层面的字段，完整正文留在 run 目录里，避免上下文被上游细节塞满。
+   */
+  loadUpstreamResults(task) {
+    const deps = (task.deps || []).filter(Boolean);
+    if (!deps.length) return [];
+    const resultsDir = path.join(this.store.root, 'results');
+    let files = [];
+    try { files = fs.readdirSync(resultsDir); } catch { return []; }
+    const items = [];
+    for (const depId of deps) {
+      let best = null;
+      let bestRound = -1;
+      for (const file of files) {
+        if (!file.startsWith(`${depId}-r`) || !file.endsWith('.json')) continue;
+        const r = Number(file.slice(depId.length + 2, -5)) || 0;
+        if (r > bestRound) {
+          bestRound = r;
+          best = file;
+        }
+      }
+      if (!best) continue;
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(resultsDir, best), 'utf-8'));
+        items.push({
+          taskId: data.taskId || depId,
+          taskTitle: data.taskTitle || '',
+          role: data.role || '',
+          status: data.status || '',
+          summary: data.summary || '',
+          changes: (data.changes || []).map((c) => c.path).filter(Boolean),
+          openQuestions: data.openQuestions || [],
+          resultPath: `results/${best}`,
+        });
+      } catch { /* 结果文件损坏时跳过，不阻断本轮 */ }
+    }
+    return items;
+  }
+
   readFiles(paths) {
     const files = {};
     let total = 0;
@@ -1263,8 +1480,64 @@ export class Orchestrator extends EventEmitter {
         type: 'verdict', round, taskId: task.id, taskTitle: task.title,
         owner: task.owner, verdict: { ...verdict, status }, status,
       });
-      this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
       const reviewerId = this.pack.reviewers[0] || this.pack.planner;
+      // P1-1 返工闭环：未通过时把缺陷整理成 rework 退回原负责人；返工次数用尽则升级制作人。
+      let reworkExhausted = false;
+      if (status === 'pass') {
+        task.reworkCount = 0;
+      } else {
+        const attempts = Number(task.reworkCount || 0);
+        const limit = Math.max(1, Number(this.config.maxReworkAttempts) || 2);
+        if (attempts >= limit) {
+          reworkExhausted = true;
+          task.status = 'failed';
+          task.roundClosed = round;
+          appendNote(task, `连续返工 ${attempts} 次仍未通过评审，已标记失败并升级制作人`);
+          this.roundCtx.caveats.push(`任务 ${task.id}「${task.title}」返工 ${attempts} 次未通过，已标记失败`);
+          this.reworkRounds += 1;
+        } else {
+          task.reworkCount = attempts + 1;
+          const reasons = (verdict.defects && verdict.defects.length)
+            ? verdict.defects
+            : [verdict.reason || '未通过评审'];
+          this.bus.send({
+            round,
+            sender: reviewerId,
+            recipients: [task.owner],
+            type: 'rework',
+            subject: `返工（第${task.reworkCount}次）：${task.title}`,
+            body: `${verdict.reason || '评审未通过'}\n`
+              + `缺陷：${reasons.join('；')}\n请按验收标准补齐后重新交付。`,
+            payload: { taskId: task.id, reasons, attempt: task.reworkCount },
+            about: { taskId: task.id },
+            dedupeKey: `${task.id}:rework:r${round}`,
+            priority: 'P0',
+            requiresReply: false,
+          });
+          this.emitEvent({
+            type: 'rework', round, taskId: task.id, taskTitle: task.title,
+            owner: task.owner, attempt: task.reworkCount, reasons,
+          });
+        }
+      }
+      if (reworkExhausted) {
+        this.bus.send({
+          round,
+          sender: reviewerId,
+          recipients: [this.pack.planner],
+          type: 'question',
+          subject: `返工无进展，需要裁决：${task.title}`,
+          body: `任务 ${task.id} 连续 ${task.reworkCount || this.config.maxReworkAttempts} 次返工仍未通过评审。`
+            + `\n原因：${(verdict.defects || [verdict.reason || '']).join('；')}`
+            + '\n请决定：拆分任务、调整验收标准，或改为人工介入。',
+          payload: { question: `任务 ${task.id} 返工无进展，如何处置` },
+          about: { taskId: task.id },
+          dedupeKey: `${task.id}:escalate-rework:r${round}`,
+          priority: 'P0',
+          requiresReply: true,
+        });
+      }
+      this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
       const recipients = [task.owner, this.pack.planner].filter((r) => r && r !== reviewerId);
       if (recipients.length) {
         const verdictType = status === 'pass' ? 'pass' : status === 'partial' ? 'partial' : 'fail';
@@ -1334,7 +1607,7 @@ export class Orchestrator extends EventEmitter {
       this.roundCtx.caveats.push('决策输出无法解析，按剩余任务自动判断续轮');
       decision = {
         summary: '决策解析失败，按确定性规则续轮或收口。',
-        continue: openTasks.length > 0 && round < this.config.maxRounds,
+        continue: openTasks.length > 0 && round < this.roundLimit,
         next_focus: openTasks.length ? '继续处理未闭合任务' : '',
         carry_over: [],
         decisions: [],
@@ -1347,6 +1620,8 @@ export class Orchestrator extends EventEmitter {
       const added = this.blackboard.addMany(decision.decisions, decider.id, round);
       this.log(`[${round}] 新增决策 ${added} 条`);
     }
+    // P2-2：跨轮仍未解决的问题由制作人裁定，落黑板并发 decision 消息。
+    this.arbitrateQuestions(round);
     if (decision.continue && openTasks.length && decision.carry_over.length) {
       this.log(`[${round}] 已有 ${openTasks.length} 个未闭合任务，忽略重复的 carry_over，直接续跑原任务`);
     }
@@ -1420,9 +1695,9 @@ export class Orchestrator extends EventEmitter {
       }
       return true;
     }
-    if (round >= this.config.maxRounds) {
+    if (round >= this.roundLimit) {
       this.status = 'max_rounds';
-      this.stopReason = `达到最大轮次 ${this.config.maxRounds}，仍有 ${openTasks.length} 个未闭合任务`;
+      this.stopReason = `达到最大轮次 ${this.roundLimit}，仍有 ${openTasks.length} 个未闭合任务`;
       return true;
     }
     const fingerprint = this.progressFingerprint();
@@ -1524,6 +1799,9 @@ export class Orchestrator extends EventEmitter {
     if (this.parseFailures) caveats.push(`模型输出解析失败 ${this.parseFailures} 次，已保存原文供人工复核。`);
     if (this.reviewFallbacks) caveats.push(`评审兜底 ${this.reviewFallbacks} 次，相关任务未被判定为通过。`);
     if (this.bus.dropped) caveats.push(`因单轮限流丢弃消息 ${this.bus.dropped} 条。`);
+    if (this.reworkRounds) caveats.push(`有 ${this.reworkRounds} 个任务返工次数用尽仍未通过评审，已升级制作人。`);
+    if (this.escalations) caveats.push(`超过阈值未答复的问题升级给制作人 ${this.escalations} 次。`);
+    if (this.arbitrations) caveats.push(`制作人仲裁未答问题 ${this.arbitrations} 个，结论已写入黑板。`);
     if (this.remotePlanErrors) caveats.push(`服务端规划不可用 ${this.remotePlanErrors} 次，已回退本机 hermes 规划。`);
     if (this.recon && this.recon.candidates.length) {
       caveats.push(`现场侦察候选 ${this.recon.candidates.length} 条，未闭环的候选会留在后续轮次继续处理。`);
@@ -1560,6 +1838,11 @@ export class Orchestrator extends EventEmitter {
       artifacts: this.artifacts.slice(),
       messageTotal: stats.total,
       pendingQuestions: stats.pendingQuestions,
+      resumedFrom: this.resumedFrom,
+      baseRound: this.baseRound,
+      reworkRounds: this.reworkRounds,
+      escalations: this.escalations,
+      arbitrations: this.arbitrations,
       llmCalls: this.llmCalls,
       llmErrors: this.llmErrors,
       parseFailures: this.parseFailures,
@@ -1750,6 +2033,8 @@ export function taskToDict(task) {
     evidence: (task.evidence || []).slice(),
     roundCreated: task.roundCreated,
     roundClosed: task.roundClosed,
+    reworkCount: Number(task.reworkCount || 0),
+    requester: task.requester || '',
     notes: task.notes.slice(),
     artifacts: task.artifacts.slice(),
   };
