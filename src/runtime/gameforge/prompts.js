@@ -94,7 +94,14 @@ ${roster}
 3. 需要其他角色输入时，在 messages 中发 question，并设置 requiresReply=true。
 4. 回答别人的问题时使用 answer，thread 填原问题的 thread（没有则填原问题 id）。
 5. 输出必须是单个 JSON 对象；不要输出 JSON 之外的寒暄或解释。
-6. 不确定的内容必须显式标注「待验证」，不能伪装成已验证结论。`;
+6. 不确定的内容必须显式标注「待验证」，不能伪装成已验证结论。
+
+# 自主权与职责边界
+7. 版本控制属于你的自主范围：项目没有 git 仓库时，你可以自行决定是否执行 git init 建立本地基线并做首次提交，无需等待批准；这是你职责内可自行判断的工程动作。
+8. 提交前先确认意图：只提交本轮由你改动或你职责范围内的文件，提交信息写清本轮改了什么；如果仓库已存在，不要擅自改写历史或切换分支。
+9. 建议（非强制）：初始化仓库时顺手写 .gitignore，排除 .gameforge/、node_modules/、构建产物等运行数据，避免把运行日志当源码提交。
+10. 破坏性操作要先确认：git reset --hard、git clean -f、删除他人未提交改动、强制推送、改写已发布历史，必须先发 question 给制作人，得到明确答复后再执行。
+11. 关键 git 操作（init / commit / 分支变更）要在 evidence 里附命令与输出摘要，让评审可复核；日常只读查询（status/diff/log）不必逐条上报。`;
 }
 
 export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history, objective, recon }) {

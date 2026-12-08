@@ -163,7 +163,7 @@ export function runRecon(workspace, { maxFiles = 400, maxMarkers = 24 } = {}) {
     candidates.push({
       kind: 'risk',
       severity: 'P2',
-      title: '未读取到 git 提交历史（可能是非 git 目录），改动影响面无法回溯',
+      title: '项目未启用版本控制（未读到 git 提交历史）；负责人可自行决定是否初始化本地仓库',
       file: '',
       line: 0,
       snippet: '',
