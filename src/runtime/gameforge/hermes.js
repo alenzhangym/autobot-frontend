@@ -274,8 +274,9 @@ export class HermesService {
       cwd: this.projectDir,
       timeoutMs: this.config.timeoutSec > 0 ? this.config.timeoutSec * 1000 : 0,
       heartbeatMs: (this.config.heartbeatSec || 15) * 1000,
-      onStream: this.onStream,
-      onHeartbeat: this.onHeartbeat,
+      // 并发执行时回调必须自带角色信息，否则多角色的流式输出会互相串台。
+      onStream: this.onStream ? (stream, line) => this.onStream(stream, line, meta) : null,
+      onHeartbeat: this.onHeartbeat ? (seconds) => this.onHeartbeat(seconds, meta) : null,
     });
     const stdout = (result.stdout || '').trim();
     const stderr = (result.stderr || '').trim();

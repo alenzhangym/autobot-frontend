@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 轮次编排器：计划 → 执行 → 评审 → 决策 → 收敛/续轮。
  *
  * 端侧版本在原型基础上做了两件事：
@@ -30,9 +30,17 @@ const ROLE_KEYS = ['summary', 'artifacts', 'evidence', 'task_status', 'messages'
 const REVIEW_KEYS = ['verdicts', 'summary'];
 const DECIDE_KEYS = ['continue', 'summary', 'carry_over'];
 
-/** 任务标题归一化：去空白/标点/大小写差异，用于跨轮去重。 */
-function normalizeTitle(title) {
-  return String(title || '').toLowerCase().replace(/[\s\u3000]+/g, '').replace(/[：:，,。.、；;（）()【】\[\]"'“”‘’]/g, '');
+/**
+ * 任务标题归一化：去空白/标点/大小写差异，并剥掉 tail 引用后缀（如「（T2-C1）」），
+ * 用于跨轮去重。carry_over 生成的标题会被计划阶段改写成「原标题（T2-C1）」，
+ * 不剥后缀就会把同一件事当成两条任务重复派发。
+ */
+export function normalizeTitle(title) {
+  return String(title || '')
+    .replace(/[(（]\s*T\d+-[A-Z]?\d+\s*[)）]\s*$/i, '')
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[：:，,。.、；;（）()【】\[\]"'“”‘’]/g, '');
 }
 
 export class Orchestrator extends EventEmitter {
@@ -43,11 +51,17 @@ export class Orchestrator extends EventEmitter {
       rolePack: 'gamedev',
       maxMessagesPerRound: 40,
       maxArtifactChars: 40000,
-      wallBudgetSec: 3600,
+      // A：真实项目里一次 hermes 角色调用常要数分钟，默认给 3 小时墙钟，避免一轮没跑完就判超预算。
+      wallBudgetSec: 10800,
+      // 没有实测样本时，按每次调用 5 分钟估算本轮任务数。
+      expectedCallSec: 300,
+      // D：不同角色可并发执行（同一角色仍串行，避免命名会话冲突）。
+      maxConcurrentRolesPerRound: 2,
       objective: '',
       // 每轮预算：任务数 / 角色调用数 / 单角色调用上限
       maxTasksPerRound: 8,
-      maxRoleCallsPerRound: 10,
+      // 5 个角色各 2 次调用 + 规划/评审/决策，留出余量，避免第 2 个任务永远排不上。
+      maxRoleCallsPerRound: 14,
       maxCallsPerRolePerRound: 3,
       // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
@@ -92,27 +106,24 @@ export class Orchestrator extends EventEmitter {
       this.workspace.root,
       (line) => this.log(line),
     );
-    // 本机 hermes 的 stdout/stderr 逐行广播，带上当前角色，供端侧「实时输出」面板展示。
-    this.currentLogRole = null;
-    this.hermes.onStream = (stream, line) => {
-      const who = this.currentLogRole;
+    // 本机 hermes 的 stdout/stderr 逐行广播：角色信息随回调一起带出，并发执行时不串台。
+    this.hermes.onStream = (stream, line, meta) => {
       this.emitEvent({
         type: 'hermes.stream',
-        round: this.round,
-        role: who?.id || '',
-        roleName: who?.name || '',
+        round: meta?.round ?? this.round,
+        role: meta?.role || '',
+        roleName: meta?.roleName || '',
         stream,
         message: line,
       });
     };
     // 进程心跳：不设时间超时，只如实告知「该角色的 hermes 进程还活着」。
-    this.hermes.onHeartbeat = (seconds) => {
-      const who = this.currentLogRole;
+    this.hermes.onHeartbeat = (seconds, meta) => {
       this.emitEvent({
         type: 'hermes.alive',
-        round: this.round,
-        role: who?.id || '',
-        roleName: who?.name || '',
+        round: meta?.round ?? this.round,
+        role: meta?.role || '',
+        roleName: meta?.roleName || '',
         seconds,
       });
     };
@@ -125,6 +136,9 @@ export class Orchestrator extends EventEmitter {
     this.reworkRounds = 0;
     this.escalations = 0;
     this.arbitrations = 0;
+    // A：实测调用耗时（毫秒），用于在计划阶段估算本轮能跑多少任务。
+    this.callDurations = [];
+    this.roleCallDurations = [];
     this.profile = {};
     this.recon = null;
     this.projectBrief = '';
@@ -154,7 +168,7 @@ export class Orchestrator extends EventEmitter {
     return {
       round, artifacts: [], artifactContents: {}, verdicts: [], caveats: [], phase: 'plan',
       attempted: new Set(), announced: new Set(), roleCalls: 0, llmCalls: 0, roleCallsByRole: {},
-      budgetExhausted: false, plan: null,
+      budgetExhausted: false, plan: null, lastScheduledRole: '',
     };
   }
 
@@ -562,9 +576,12 @@ export class Orchestrator extends EventEmitter {
       });
     }
 
-    // P0-5：单轮任务数预算，超出按优先级裁剪并记 caveat。
+    // P0-5 + A：单轮任务数预算。上限同时受「配置值」和「剩余墙钟能跑多少」约束，
+    // 避免第 2 轮派 15 个任务、执行到一半就撞墙钟的情况。
     let selected = raw;
-    const maxTasks = Math.max(1, Number(this.config.maxTasksPerRound) || 8);
+    const configuredMax = Math.max(1, Number(this.config.maxTasksPerRound) || 8);
+    const budgetMax = this.budgetAwareTaskLimit(round);
+    const maxTasks = Math.min(configuredMax, budgetMax);
     if (raw.length > maxTasks) {
       const ranked = raw.slice().sort(
         (a, b) => (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9),
@@ -572,7 +589,7 @@ export class Orchestrator extends EventEmitter {
       selected = ranked.slice(0, maxTasks);
       const dropped = ranked.slice(maxTasks);
       this.roundCtx.caveats.push(
-        `本轮计划任务 ${raw.length} 个超出预算 ${maxTasks}，已顺延：${dropped.map((t) => t.title).join('、')}`,
+        `本轮计划任务 ${raw.length} 个超出预算 ${maxTasks}（配置 ${configuredMax}，按剩余墙钟估算 ${budgetMax}），已顺延：${dropped.map((t) => t.title).join('、')}`,
       );
     }
 
@@ -607,12 +624,43 @@ export class Orchestrator extends EventEmitter {
       seenKeys.add(key);
       const prev = existing.get(key);
       if (prev) {
+        // 沿用未闭合任务，但把计划里更完整的说明/验收补进去，避免丢掉新信息。
+        if (item.detail && !prev.detail.includes(item.detail)) {
+          prev.detail = `${prev.detail}\n补充：${item.detail}`.slice(0, 4000);
+        }
+        if (item.acceptance && !prev.acceptance.includes(item.acceptance)) {
+          prev.acceptance = `${prev.acceptance}\n补充：${item.acceptance}`.slice(0, 2000);
+        }
         this.roundCtx.caveats.push(`与未闭合任务 ${prev.id} 重复，沿用原任务：${item.title}`);
         continue;
       }
       deduped.push(item);
     }
     selected = deduped;
+
+    // B：单角色调用配额。角色每轮最多 maxCallsPerRolePerRound 次调用，
+    // 超过配额的任务在计划阶段就顺延，而不是执行到一半耗尽预算、其他角色零执行。
+    const roleQuota = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    const roleLoad = {};
+    for (const task of this.tasks.values()) {
+      if (isOpen(task)) roleLoad[task.owner] = (roleLoad[task.owner] || 0) + 1;
+    }
+    const deferredByQuota = [];
+    selected = selected.filter((item) => {
+      const used = roleLoad[item.owner] || 0;
+      if (used >= roleQuota) {
+        deferredByQuota.push(item);
+        return false;
+      }
+      roleLoad[item.owner] = used + 1;
+      return true;
+    });
+    if (deferredByQuota.length) {
+      this.roundCtx.caveats.push(
+        `以下任务超出单角色 ${roleQuota} 次调用配额，已顺延下一轮：`
+        + deferredByQuota.map((t) => `${t.owner}「${t.title}」`).join('、'),
+      );
+    }
 
     // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
     // 已有未闭合任务的角色视为已覆盖，不再补一条重复任务。
@@ -623,6 +671,8 @@ export class Orchestrator extends EventEmitter {
     const filled = [];
     for (const roleId of this.pack.executionOrder) {
       if (covered.has(roleId)) continue;
+      // 配额已满的角色本轮不再补任务，否则补齐会把刚裁掉的任务又加回来。
+      if ((roleLoad[roleId] || 0) >= roleQuota) continue;
       const role = this.pack.roles[roleId];
       const deliverable = (role.deliverables && role.deliverables[0]) || '本轮交付';
       selected.push({
@@ -635,6 +685,7 @@ export class Orchestrator extends EventEmitter {
         reconRefs: [],
       });
       covered.add(roleId);
+      roleLoad[roleId] = (roleLoad[roleId] || 0) + 1;
       filled.push(role.name);
     }
     if (filled.length) {
@@ -845,47 +896,83 @@ export class Orchestrator extends EventEmitter {
     // P2-1：先把超时未答的问题升级给制作人，让它们在本轮就有机会被处理。
     this.escalateStaleQuestions(round);
     const handledQuestions = new Set();
-    for (let guard = 0; guard < 200; guard += 1) {
+    // D：不同角色的任务可并发执行；同一角色仍串行，避免同名 hermes 会话冲突。
+    const concurrency = Math.max(1, Number(this.config.maxConcurrentRolesPerRound) || 2);
+    for (let guard = 0; guard < 400; guard += 1) {
       if (this.stopRequested || this.wallExceeded() || this.roundCtx.budgetExhausted) break;
       this.markDependencyBlocked(round);
       const allTasks = [...this.tasks.values()];
       const open = allTasks.filter((t) => isOpen(t) && t.roundCreated <= round);
       if (open.length === 0 && this.bus.pendingQuestions().length === 0) break;
       // 依赖解析必须在全量任务上做：已完成的前置任务不在 open 里。
-      const ready = readyTasks(allTasks)
-        .filter((t) => isOpen(t) && t.roundCreated <= round
-          && !this.roundCtx.attempted.has(t.id) && t.status !== 'blocked')
-        .sort((a, b) => (
-          (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9)
-          || a.roundCreated - b.roundCreated
-          || String(a.id).localeCompare(String(b.id))
-        ));
-      const task = ready[0] || null;
-      let roleId = task ? task.owner : '';
-      if (!task) {
-        // 没有就绪任务时才处理提问：只跑一条最早的未答问题，避免空转吃预算。
+      const readyAll = readyTasks(allTasks).filter((t) => isOpen(t) && t.roundCreated <= round
+        && !this.roundCtx.attempted.has(t.id) && t.status !== 'blocked');
+
+      // B：同一优先级档内做角色轮转，避免一个角色连续吃掉全部调用配额。
+      const batch = [];
+      const usedRoles = new Set();
+      while (batch.length < concurrency) {
+        const candidates = readyAll.filter((t) => !usedRoles.has(t.owner)
+          && this.hasRoleBudget(t.owner)
+          && !batch.includes(t));
+        if (candidates.length === 0) break;
+        const bestRank = Math.min(...candidates.map((t) => PRIORITY_RANK[t.priority] ?? 9));
+        const pool = candidates
+          .filter((t) => (PRIORITY_RANK[t.priority] ?? 9) === bestRank)
+          .sort((a, b) => a.roundCreated - b.roundCreated
+            || String(a.id).localeCompare(String(b.id)));
+        const pick = pool.find((t) => t.owner !== this.roundCtx.lastScheduledRole) || pool[0];
+        batch.push(pick);
+        usedRoles.add(pick.owner);
+        this.roundCtx.attempted.add(pick.id);
+        this.roundCtx.lastScheduledRole = pick.owner;
+      }
+
+      if (batch.length === 0) {
+        // 没有可执行任务：要么配额已满，要么只剩提问需要处理。
+        const blockedByQuota = readyAll.filter((t) => !this.hasRoleBudget(t.owner));
+        if (readyAll.length && blockedByQuota.length === readyAll.length) {
+          this.roundCtx.budgetExhausted = true;
+          const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+          const roles = [...new Set(blockedByQuota.map((t) => t.owner))].join('、');
+          const msg = `本轮调用配额已用尽（${roles} 达单角色上限 ${maxRole} 次），`
+            + `${blockedByQuota.length} 个任务顺延下一轮`;
+          this.roundCtx.caveats.push(msg);
+          this.log(msg);
+          this.emitEvent({
+            type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统', text: msg,
+          });
+          break;
+        }
         const question = this.bus.pendingQuestions().find((q) => !handledQuestions.has(q.id));
-        if (!question) break;
-        roleId = (question.recipients || []).find((r) => this.pack.roles[r]) || '';
-        if (!roleId) break;
+        const roleId = question
+          ? (question.recipients || []).find((r) => this.pack.roles[r] && this.hasRoleBudget(r))
+          : '';
+        if (!question || !roleId) break;
         handledQuestions.add(question.id);
+        const inbox = this.bus.collect(roleId);
+        for (const message of inbox) {
+          if (message.type === 'question') handledQuestions.add(message.id);
+        }
+        this.announceRole(round, roleId, null);
+        await this.runRoleTurn(round, roleId, null, inbox);
+        continue;
       }
-      if (task) this.roundCtx.attempted.add(task.id);
-      const inbox = this.bus.collect(roleId);
-      for (const message of inbox) {
-        if (message.type === 'question') handledQuestions.add(message.id);
-      }
-      const role = this.pack.roles[roleId];
-      if (!this.roundCtx.announced.has(roleId)) {
-        this.roundCtx.announced.add(roleId);
-        this.emitEvent({ type: 'phase', round, phase: 'execute', label: `执行 · ${role.name}` });
-        this.emitEvent({
-          type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
-          text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
-        });
-      }
-      this.roundCtx.phase = 'execute';
-      await this.runRoleTurn(round, roleId, task, inbox);
+
+      // 并发执行这一批任务；单个角色异常不影响同批其他角色。
+      await Promise.all(batch.map(async (task) => {
+        const inbox = this.bus.collect(task.owner);
+        for (const message of inbox) {
+          if (message.type === 'question') handledQuestions.add(message.id);
+        }
+        this.announceRole(round, task.owner, task);
+        try {
+          await this.runRoleTurn(round, task.owner, task, inbox);
+        } catch (err) {
+          this.roundCtx.caveats.push(`${task.owner} 执行 ${task.id} 异常：${String(err.message).slice(0, 200)}`);
+          this.log(`[${round}] ${task.owner} 执行 ${task.id} 异常：${err.message}`);
+        }
+      }));
     }
 
     this.markDependencyBlocked(round);
@@ -1011,6 +1098,20 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  /** 角色首次在本轮执行时广播阶段与「执行 · 角色」提示。 */
+  announceRole(round, roleId, task) {
+    const role = this.pack.roles[roleId];
+    if (!role) return;
+    this.roundCtx.phase = 'execute';
+    if (this.roundCtx.announced.has(roleId)) return;
+    this.roundCtx.announced.add(roleId);
+    this.emitEvent({ type: 'phase', round, phase: 'execute', label: `执行 · ${role.name}` });
+    this.emitEvent({
+      type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
+      text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
+    });
+  }
+
   /** 依赖里出现失败/阻塞任务时，把下游任务一并标记阻塞。 */
   markDependencyBlocked(round) {
     const all = [...this.tasks.values()];
@@ -1027,10 +1128,52 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  /** A：角色调用耗时的中位数（秒）；还没有样本时退回配置的估计值。 */
+  roleCallSec() {
+    if (!this.roleCallDurations.length) {
+      return Math.max(30, Number(this.config.expectedCallSec) || 300);
+    }
+    const sorted = this.roleCallDurations.slice().sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
+  elapsedSec() {
+    return (Date.now() - this.startedAt) / 1000;
+  }
+
+  remainingSec() {
+    return Math.max(0, Number(this.config.wallBudgetSec || 0) - this.elapsedSec());
+  }
+
+  /**
+   * A：按剩余墙钟预算反推本轮可执行任务数。
+   * 预留评审+决策两次调用与 10% 余量；每个任务按一次角色调用 + 20% 读取/重试开销估算。
+   */
+  budgetAwareTaskLimit() {
+    const configured = Math.max(1, Number(this.config.maxTasksPerRound) || 8);
+    const perCall = this.roleCallSec();
+    const remaining = this.remainingSec();
+    const usable = remaining - perCall * 2 - remaining * 0.1;
+    if (usable <= 0) return 1;
+    const slots = Math.floor(usable / (perCall * 1.2));
+    // 同时受本轮总调用余额约束：已花掉的规划调用要从配额里扣除。
+    const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
+    const callsLeft = Math.max(1, maxRound - (this.roundCtx.llmCalls || 0));
+    return Math.max(1, Math.min(configured, slots, callsLeft));
+  }
+
+  /** 该角色/整轮是否还有调用配额；调度前先判断，避免选中后才发现预算已满。 */
+  hasRoleBudget(roleId) {
+    const ctx = this.roundCtx;
+    const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
+    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    return (ctx.roleCallsByRole[roleId] || 0) < maxRole && ctx.llmCalls < maxRound;
+  }
+
   /** 每轮预算：总调用数（含规划/评审/决策）+ 单角色调用数。 */
   consumeRoleBudget(round, roleId) {
     const ctx = this.roundCtx;
-    const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 10);
+    const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
     const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
     const roleCount = ctx.roleCallsByRole[roleId] || 0;
     if (ctx.llmCalls >= maxRound || roleCount >= maxRole) {
@@ -1105,13 +1248,32 @@ export class Orchestrator extends EventEmitter {
     }
     let parsedRole = prompts.parseJsonLoose(result.text, ROLE_KEYS);
     if (!prompts.hasContractField(parsedRole, ROLE_KEYS)) parsedRole = null;
+    // F：解析失败先重试一次，避免一次坏输出作废整次（可能十几分钟的）调用。
+    let finalText = result.text;
+    if (!parsedRole && this.consumeRoleBudget(round, roleId)) {
+      const retryUser = `${user}\n\n# 重试要求\n上一次输出无法解析为契约 JSON。请重新输出，只包含一个 JSON 对象，`
+        + '不要 Markdown 代码块标记，不要任何解释文字。';
+      const retry = await this.callLlm(
+        round, 'role', `${roleId}-retry`, system, retryUser, { ...meta, retry: 1 }, role,
+      );
+      if (retry.ok) {
+        const retryObj = prompts.parseJsonLoose(retry.text, ROLE_KEYS);
+        if (prompts.hasContractField(retryObj, ROLE_KEYS)) {
+          parsedRole = retryObj;
+          this.roundCtx.caveats.push(`${roleId} 首次输出无法解析，重试后成功`);
+        }
+        finalText = retry.text;
+      } else {
+        this.roundCtx.caveats.push(`${roleId} 解析失败后的重试调用失败：${retry.error.slice(0, 160)}`);
+      }
+    }
     const obj = parsedRole;
     if (!obj) {
       this.parseFailures += 1;
       const rel = this.store.writeArtifact(
-        round, roleId, `${roleId}-round${round}-raw.txt`, result.text, this.config.maxArtifactChars,
+        round, roleId, `${roleId}-round${round}-raw.txt`, finalText, this.config.maxArtifactChars,
       );
-      this.registerArtifact(rel, roleId, task, result.text);
+      this.registerArtifact(rel, roleId, task, finalText);
       if (task) {
         task.status = 'partial';
         appendNote(task, '输出里没有可识别的契约 JSON（可能被工具预览/截断破坏），已保存原文供人工复核');
@@ -1408,10 +1570,14 @@ export class Orchestrator extends EventEmitter {
   // ── 评审 ──────────────────────────────────────────────────────────────
 
   async runReview(round) {
+    // E：只评审本轮真正执行过的任务。没获得执行机会的任务不算「验收失败」，
+    // 保持原状态顺延下一轮，也不生成返工消息（否则会白占下一轮预算）。
+    const executed = new Set(this.roundCtx.attempted);
     const candidates = [...this.tasks.values()].filter((t) => (
-      t.roundCreated <= round && t.status !== 'blocked' && (isOpen(t) || t.roundClosed === round)
+      t.roundCreated <= round && t.status !== 'blocked'
+      && (t.roundClosed === round || (executed.has(t.id) && isOpen(t)))
     ));
-    if (candidates.length === 0) return { summary: '本轮无任务，跳过评审', verdicts: [], fallback: false };
+    if (candidates.length === 0) return { summary: '本轮无任务执行，跳过评审', verdicts: [], fallback: false };
 
     const artifacts = {};
     for (const item of this.roundCtx.artifacts) {
@@ -1826,6 +1992,9 @@ export class Orchestrator extends EventEmitter {
         maxTasksPerRound: this.config.maxTasksPerRound,
         maxRoleCallsPerRound: this.config.maxRoleCallsPerRound,
         maxCallsPerRolePerRound: this.config.maxCallsPerRolePerRound,
+        wallBudgetSec: this.config.wallBudgetSec,
+        maxConcurrentRolesPerRound: this.config.maxConcurrentRolesPerRound,
+        roleCallMedianSec: Math.round(this.roleCallSec()),
       },
       recon: this.recon ? {
         scannedFiles: this.recon.scannedFiles,
@@ -1866,7 +2035,6 @@ export class Orchestrator extends EventEmitter {
 
   async callLlm(round, phase, tag, system, user, meta, role) {
     this.roundCtx.llmCalls = (this.roundCtx.llmCalls || 0) + 1;
-    this.currentLogRole = role ? { id: role.id, name: role.name } : null;
     const callKey = `${round}-${phase}-${tag}-${role?.id || 'role'}`;
     // 把该角色实际收到的提示词（system + user）广播出去，页面上可逐角色核对。
     this.emitEvent({
@@ -1894,15 +2062,10 @@ export class Orchestrator extends EventEmitter {
       promptChars: String(system || '').length + String(user || '').length,
       timeoutSec: this.hermes.config?.timeoutSec || 0,
     });
-    let result;
-    try {
-      result = await this.hermes.complete({
-        round, phase, tag, system, user,
-        meta: { ...meta, temperature: role?.temperature ?? 0.4 },
-      });
-    } finally {
-      this.currentLogRole = null;
-    }
+    const result = await this.hermes.complete({
+      round, phase, tag, system, user,
+      meta: { ...meta, roleName: role?.name || '', temperature: role?.temperature ?? 0.4 },
+    });
     const output = String(result?.text || '');
     this.emitEvent({
       type: 'hermes.call.finished',
@@ -1920,6 +2083,16 @@ export class Orchestrator extends EventEmitter {
       outputTruncated: output.length > 16000,
     });
     this.llmCalls += 1;
+    // 记录真实耗时：计划阶段据此估算本轮能容纳多少任务（A 预算自适应）。
+    if (Number(result?.durationMs) > 0) {
+      const seconds = Number(result.durationMs) / 1000;
+      this.callDurations.push(seconds);
+      if (this.callDurations.length > 30) this.callDurations.shift();
+      if (phase === 'role') {
+        this.roleCallDurations.push(seconds);
+        if (this.roleCallDurations.length > 20) this.roleCallDurations.shift();
+      }
+    }
     // 记录角色当前使用的命名会话（name/id），落盘到 run 目录并广播，便于恢复时核对。
     const sessionInfo = role ? this.hermes.sessionInfo(role.id) : null;
     if (sessionInfo) {

@@ -2636,6 +2636,9 @@ app.post('/api/gameforge/sessions', (req, res) => {
       maxTasksPerRound: Number(body.maxTasksPerRound) || undefined,
       maxRoleCallsPerRound: Number(body.maxRoleCallsPerRound) || undefined,
       maxCallsPerRolePerRound: Number(body.maxCallsPerRolePerRound) || undefined,
+      // A/D：墙钟预算与并发角色数；不传则用编排器默认（3 小时 / 2 路）。
+      wallBudgetSec: Number(body.wallBudgetSec) || undefined,
+      maxConcurrentRolesPerRound: Number(body.maxConcurrentRolesPerRound) || undefined,
     });
     if (result.error) return res.status(409).json(result);
     console.log(`[GameForge] started run=${result.runId} session=${sessionId} project=${projectDir}`);
@@ -2767,6 +2770,10 @@ app.post('/api/gameforge/sessions/:id/resume', (req, res) => {
       hermes: gameForgeHermesConfig(body),
       backend: { host: body.backendHost, token: body.token },
       plannerMode: body.plannerMode || process.env.AUTOBOT_GAMEFORGE_PLANNER || 'local',
+      maxTasksPerRound: Number(body.maxTasksPerRound) || undefined,
+      maxCallsPerRolePerRound: Number(body.maxCallsPerRolePerRound) || undefined,
+      wallBudgetSec: Number(body.wallBudgetSec) || undefined,
+      maxConcurrentRolesPerRound: Number(body.maxConcurrentRolesPerRound) || undefined,
     });
     if (result.error) return res.status(409).json(result);
     console.log(`[GameForge] resumed run=${result.runId} session=${req.params.id}`);

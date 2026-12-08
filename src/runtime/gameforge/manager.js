@@ -21,6 +21,7 @@ export class GameForgeManager {
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
     requirePlanApproval = false, autoApprove = false, plannerMode = 'local', title = '',
     maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
+    wallBudgetSec, maxConcurrentRolesPerRound,
     runId: fixedRunId = '', resumeRunDir = '',
   }) {
     if (!sessionId) throw new Error('sessionId is required');
@@ -45,6 +46,11 @@ export class GameForgeManager {
       maxTasksPerRound,
       maxRoleCallsPerRound,
       maxCallsPerRolePerRound,
+      // A/D：按真实调用耗时做预算自适应，并允许不同角色并发执行。
+      ...(Number(wallBudgetSec) > 0 ? { wallBudgetSec: Number(wallBudgetSec) } : {}),
+      ...(Number(maxConcurrentRolesPerRound) > 0
+        ? { maxConcurrentRolesPerRound: Number(maxConcurrentRolesPerRound) }
+        : {}),
       // P3-2：续跑时复用上次 run 目录，backlog/results/contexts 直接接上。
       resumeRunDir,
       // P1-2：仅在 plannerMode=server/auto 时使用；local 不依赖服务端。
@@ -98,7 +104,8 @@ export class GameForgeManager {
    */
   resume({
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
-    plannerMode = 'local', title = '',
+    plannerMode = 'local', title = '', maxTasksPerRound, maxCallsPerRolePerRound,
+    wallBudgetSec, maxConcurrentRolesPerRound,
   } = {}) {
     if (!sessionId) return { error: 'sessionId is required' };
     if (!projectDir) return { error: 'projectDir is required' };
@@ -128,6 +135,10 @@ export class GameForgeManager {
       backend,
       plannerMode,
       title,
+      maxTasksPerRound,
+      maxCallsPerRolePerRound,
+      wallBudgetSec,
+      maxConcurrentRolesPerRound,
       runId: latest,
       resumeRunDir: path.join(runsRoot, latest),
     });
