@@ -3158,7 +3158,7 @@ function App() {
         const state = event.state || {}
         const lines = [
           `运行结束 · 状态 ${state.status || '-'}`,
-          `轮次 ${state.roundsCompleted ?? 0}/${state.maxRounds ?? '-'}，产出 ${(state.artifacts || []).length} 份`,
+          `轮次 ${state.roundsCompleted ?? 0}（软参考 ${state.maxRounds ?? '-'} / 安全阀 ${state.roundLimit ?? '-'}），产出 ${(state.artifacts || []).length} 份`,
           state.stopReason ? `原因：${state.stopReason}` : '',
         ]
         if ((state.caveats || []).length) lines.push(`说明：${state.caveats.slice(0, 4).join('；')}`)

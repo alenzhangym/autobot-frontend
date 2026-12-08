@@ -21,7 +21,7 @@ export class GameForgeManager {
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
     requirePlanApproval = false, autoApprove = false, plannerMode = 'local', title = '',
     maxTasksPerRound, maxRoleCallsPerRound, maxCallsPerRolePerRound,
-    wallBudgetSec, maxConcurrentRolesPerRound,
+    wallBudgetSec, maxConcurrentRolesPerRound, roundLimitMode, hardMaxRounds,
     runId: fixedRunId = '', resumeRunDir = '',
   }) {
     if (!sessionId) throw new Error('sessionId is required');
@@ -51,6 +51,9 @@ export class GameForgeManager {
       ...(Number(maxConcurrentRolesPerRound) > 0
         ? { maxConcurrentRolesPerRound: Number(maxConcurrentRolesPerRound) }
         : {}),
+      // 轮次：producer 模式由制作人决定收口，hardMaxRounds 仅作安全阀。
+      ...(roundLimitMode ? { roundLimitMode: String(roundLimitMode) } : {}),
+      ...(Number(hardMaxRounds) > 0 ? { hardMaxRounds: Number(hardMaxRounds) } : {}),
       // P3-2：续跑时复用上次 run 目录，backlog/results/contexts 直接接上。
       resumeRunDir,
       // P1-2：仅在 plannerMode=server/auto 时使用；local 不依赖服务端。
@@ -105,7 +108,7 @@ export class GameForgeManager {
   resume({
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
     plannerMode = 'local', title = '', maxTasksPerRound, maxCallsPerRolePerRound,
-    wallBudgetSec, maxConcurrentRolesPerRound,
+    wallBudgetSec, maxConcurrentRolesPerRound, roundLimitMode, hardMaxRounds,
   } = {}) {
     if (!sessionId) return { error: 'sessionId is required' };
     if (!projectDir) return { error: 'projectDir is required' };
@@ -139,6 +142,8 @@ export class GameForgeManager {
       maxCallsPerRolePerRound,
       wallBudgetSec,
       maxConcurrentRolesPerRound,
+      roundLimitMode,
+      hardMaxRounds,
       runId: latest,
       resumeRunDir: path.join(runsRoot, latest),
     });

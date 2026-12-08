@@ -67,6 +67,9 @@ export class Orchestrator extends EventEmitter {
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
       requirePlanApproval: false,
       planApprovalTimeoutSec: 1800,
+      // 轮次：producer=制作人自主决定何时收口（硬上限仅作安全阀）；hard=到 maxRounds 即停。
+      roundLimitMode: 'producer',
+      hardMaxRounds: 0,
       // P1-1 返工闭环：同一任务被评审退回的次数上限，超过即升级给制作人。
       maxReworkAttempts: 2,
       // P2-1 提问升级：未回答超过 N 轮就升级给制作人仲裁。
@@ -137,7 +140,18 @@ export class Orchestrator extends EventEmitter {
     this.tasks = new Map();
     // 续跑：baseRound 之前是上次运行已完成的轮次，本轮从 baseRound+1 开始，新预算按轮数追加。
     this.baseRound = 0;
-    this.roundLimit = Math.max(1, Number(this.config.maxRounds) || 3);
+    // 轮次限制改为「软参考 + 安全阀」：maxRounds 只是给制作人的预算参考，
+    // 是否收口由制作人根据初始目标与当前进展自行决定；安全阀只用于防止无限运行。
+    this.softRoundLimit = Math.max(1, Number(this.config.maxRounds) || 3);
+    this.roundLimitMode = this.config.roundLimitMode === 'hard' ? 'hard' : 'producer';
+    this.hardRoundLimit = this.roundLimitMode === 'hard'
+      ? this.softRoundLimit
+      : Math.max(
+        this.softRoundLimit,
+        Number(this.config.hardMaxRounds) || Math.max(6, this.softRoundLimit * 3),
+      );
+    // 兼容旧字段：所有内部停止判断都走 hardRoundLimit。
+    this.roundLimit = this.hardRoundLimit;
     this.resumedFrom = '';
     this.resumeMessages = 0;
     this.reworkRounds = 0;
@@ -237,14 +251,16 @@ export class Orchestrator extends EventEmitter {
         id, name: this.pack.roles[id].name, title: this.pack.roles[id].title,
       })),
       mode: this.hermes.config.mode,
-      maxRounds: this.config.maxRounds,
+      maxRounds: this.softRoundLimit,
       objective: this.config.objective || '',
       runDir: this.runDir,
       plannerMode: this.config.plannerMode,
       requirePlanApproval: Boolean(this.config.requirePlanApproval),
       resumedFrom: this.resumedFrom,
       baseRound: this.baseRound,
-      roundLimit: this.roundLimit,
+      roundLimit: this.hardRoundLimit,
+      softRoundLimit: this.softRoundLimit,
+      roundLimitMode: this.roundLimitMode,
     });
 
     try {
@@ -267,7 +283,8 @@ export class Orchestrator extends EventEmitter {
       });
 
       await this.hermes.start();
-      for (let round = this.baseRound + 1; round <= this.roundLimit; round += 1) {
+      // 循环上限是安全阀，不是业务终点；制作人可在决策阶段提前收口。
+      for (let round = this.baseRound + 1; round <= this.hardRoundLimit; round += 1) {
         this.round = round;
         if (this.stopRequested) {
           this.status = 'stopped';
@@ -416,7 +433,15 @@ export class Orchestrator extends EventEmitter {
       ...this.tasks.values().map((t) => Number(t.roundCreated) || 0),
     );
     this.baseRound = lastRound;
-    this.roundLimit = lastRound + Math.max(1, Number(this.config.maxRounds) || 3);
+    // 续跑同样按模式延长：制作人模式下给出新的安全阀，硬模式下只追加 softRoundLimit 轮。
+    const allowance = this.roundLimitMode === 'hard'
+      ? this.softRoundLimit
+      : Math.max(
+        this.softRoundLimit,
+        Number(this.config.hardMaxRounds) || Math.max(6, this.softRoundLimit * 3),
+      );
+    this.hardRoundLimit = lastRound + allowance;
+    this.roundLimit = this.hardRoundLimit;
 
     const board = this.store.readJson('blackboard.json');
     if (board && Array.isArray(board.entries)) {
@@ -427,7 +452,7 @@ export class Orchestrator extends EventEmitter {
     this.resumedFrom = path.basename(this.runDir);
     this.log(
       `续跑：恢复 ${this.tasks.size} 个任务、${this.resumeMessages} 条消息，`
-      + `从第 ${this.baseRound + 1} 轮继续，上限第 ${this.roundLimit} 轮`,
+      + `从第 ${this.baseRound + 1} 轮继续，安全上限第 ${this.hardRoundLimit} 轮`,
     );
   }
 
@@ -468,7 +493,7 @@ export class Orchestrator extends EventEmitter {
       const system = prompts.systemPrompt(producer, this.pack.charter(producer.id), this.pack.roleIds);
       const user = prompts.planUserPrompt({
         round,
-        maxRounds: this.config.maxRounds,
+        maxRounds: this.softRoundLimit,
         projectBrief: this.projectBrief,
         blackboard: this.blackboard.digest(),
         openTasks,
@@ -522,7 +547,7 @@ export class Orchestrator extends EventEmitter {
         body: JSON.stringify({
           sessionId: this.config.sessionId || this.runId,
           round,
-          maxRounds: this.config.maxRounds,
+          maxRounds: this.softRoundLimit,
           objective: this.config.objective || '',
           projectBrief: this.projectBrief,
           projectProfile: this.profileMeta(),
@@ -1777,6 +1802,21 @@ export class Orchestrator extends EventEmitter {
       reviewSummary: review.summary || '',
       artifactCount: this.roundCtx.artifacts.length,
       blackboard: this.blackboard.digest(3000),
+      objective: this.config.objective || '',
+      budget: {
+        soft: this.softRoundLimit,
+        hard: this.hardRoundLimit,
+        mode: this.roundLimitMode,
+        elapsedMin: Math.round(this.elapsedSec() / 60),
+        remainingMin: Math.round(this.remainingSec() / 60),
+      },
+      progress: {
+        done: allTasks.filter((t) => t.status === 'done').length,
+        open: openTasks.length,
+        rework: this.reworkRounds,
+        escalations: this.escalations,
+        arbitrations: this.arbitrations,
+      },
     });
     const result = await this.callLlm(round, 'decide', decider.id, system, user, {
       phase: 'decide', round, role: decider.id, temperature: decider.temperature,
@@ -1789,7 +1829,7 @@ export class Orchestrator extends EventEmitter {
       this.roundCtx.caveats.push('决策输出无法解析，按剩余任务自动判断续轮');
       decision = {
         summary: '决策解析失败，按确定性规则续轮或收口。',
-        continue: openTasks.length > 0 && round < this.roundLimit,
+        continue: openTasks.length > 0 && round < this.hardRoundLimit,
         next_focus: openTasks.length ? '继续处理未闭合任务' : '',
         carry_over: [],
         decisions: [],
@@ -1870,16 +1910,27 @@ export class Orchestrator extends EventEmitter {
     if (!decision.continue) {
       if (openTasks.length) {
         this.status = 'stopped_by_producer';
-        this.stopReason = `制作人要求停止，但仍有 ${openTasks.length} 个未闭合任务`;
+        this.stopReason = `制作人判定收口，但仍有 ${openTasks.length} 个未闭合任务`;
       } else {
         this.status = 'converged';
         this.stopReason = '制作人判定收口，且无未闭合任务';
       }
       return true;
     }
-    if (round >= this.roundLimit) {
-      this.status = 'max_rounds';
-      this.stopReason = `达到最大轮次 ${this.roundLimit}，仍有 ${openTasks.length} 个未闭合任务`;
+    // 软参考轮次只是预算提示：制作人明确选择继续时，只记录并继续，不强制停。
+    if (round >= this.softRoundLimit && this.roundLimitMode !== 'hard') {
+      const line = `第 ${round} 轮已到/超过软参考 ${this.softRoundLimit} 轮，制作人选择继续（安全阀 ${this.hardRoundLimit} 轮）`;
+      this.log(line);
+      this.caveats.push(line);
+      this.emitEvent({
+        type: 'round.extended', round, soft: this.softRoundLimit, hard: this.hardRoundLimit,
+        openTasks: openTasks.length,
+      });
+    }
+    if (round >= this.hardRoundLimit) {
+      this.status = 'safety_limit';
+      this.stopReason = `达到安全轮次上限 ${this.hardRoundLimit}（软参考 ${this.softRoundLimit}），`
+        + `仍有 ${openTasks.length} 个未闭合任务，为避免无限运行已停止`;
       return true;
     }
     const fingerprint = this.progressFingerprint();
@@ -1965,8 +2016,8 @@ export class Orchestrator extends EventEmitter {
 
   finalizeRun() {
     if (this.status === 'running') {
-      this.status = 'max_rounds';
-      this.stopReason = this.stopReason || '轮次结束但未显式收口';
+      this.status = 'safety_limit';
+      this.stopReason = this.stopReason || '已到安全轮次上限但未显式收口';
     }
     const stats = this.bus.stats();
     const openTasks = [...this.tasks.values()].filter(isOpen);
@@ -1996,7 +2047,9 @@ export class Orchestrator extends EventEmitter {
       roles: this.pack.roleIds,
       hermesMode: this.hermes.config.mode,
       roundsCompleted: this.rounds.length,
-      maxRounds: this.config.maxRounds,
+      maxRounds: this.softRoundLimit,
+      roundLimit: this.hardRoundLimit,
+      roundLimitMode: this.roundLimitMode,
       status: this.status,
       stopReason: this.stopReason,
       planSource: this.planSource || '',

@@ -2639,6 +2639,9 @@ app.post('/api/gameforge/sessions', (req, res) => {
       // A/D：墙钟预算与并发角色数；不传则用编排器默认（3 小时 / 2 路）。
       wallBudgetSec: Number(body.wallBudgetSec) || undefined,
       maxConcurrentRolesPerRound: Number(body.maxConcurrentRolesPerRound) || undefined,
+      // 轮次：默认由制作人决定收口，hardMaxRounds 仅作安全阀。
+      roundLimitMode: body.roundLimitMode || undefined,
+      hardMaxRounds: Number(body.hardMaxRounds) || undefined,
     });
     if (result.error) return res.status(409).json(result);
     console.log(`[GameForge] started run=${result.runId} session=${sessionId} project=${projectDir}`);
@@ -2775,6 +2778,8 @@ app.post('/api/gameforge/sessions/:id/resume', (req, res) => {
       maxCallsPerRolePerRound: Number(body.maxCallsPerRolePerRound) || undefined,
       wallBudgetSec: Number(body.wallBudgetSec) || undefined,
       maxConcurrentRolesPerRound: Number(body.maxConcurrentRolesPerRound) || undefined,
+      roundLimitMode: body.roundLimitMode || undefined,
+      hardMaxRounds: Number(body.hardMaxRounds) || undefined,
     });
     if (result.error) return res.status(409).json(result);
     console.log(`[GameForge] resumed run=${result.runId} session=${req.params.id}`);

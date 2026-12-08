@@ -76,8 +76,9 @@ export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
   "decisions": [{"key": "决策名", "value": "决策内容"}]
 }
 要求：
-- 只有所有任务通过门禁时才能 continue=false。
-- carry_over 只放未闭合任务，不要重复已通过的任务。`;
+- 是否续轮由你判断：初始目标已达成、剩余任务价值低、或继续只会重复劳动时，continue=false，并在 summary 写清收口理由（可以带未闭合任务收口）。
+- 需要继续时用 carry_over 明确下一轮任务；不要重复已通过的任务。
+- 轮次与剩余时间只是预算参考，不是硬性终点；每多跑一轮都要在 summary 说明新增价值。`;
 
 export function systemPrompt(role, charter, roleIds) {
   const roster = roleIds.map((rid) => `- ${rid}`).join('\n');
@@ -112,7 +113,7 @@ export function planUserPrompt({ round, maxRounds, projectBrief, blackboard, ope
     ? `\n# 用户本轮要求\n${objective.trim()}\n`
     : '';
   return `# 当前轮次
-第 ${round} 轮 / 最多 ${maxRounds} 轮
+第 ${round} 轮 / 软参考 ${maxRounds} 轮（轮次只是预算提示，收口时机由你在决策阶段判断）
 
 # 项目概况
 ${projectBrief}
@@ -134,6 +135,7 @@ ${(executionRoles || []).join(', ')}
 
 请规划本轮工作。若已有未闭合任务，优先围绕它们安排修复与复核，不要无意义扩张范围。
 计划会直接下发给各角色执行，不再等待用户确认；只为本轮真正有交付的角色安排任务，并写好依赖顺序。
+如果初始目标已基本达成，也可以在 notes 说明"可收口"，决策阶段据此判断是否继续。
 ${PLAN_CONTRACT}`;
 }
 
@@ -174,12 +176,26 @@ ${artifactBlocks.length ? artifactBlocks.join('\n') : '（本轮没有交付物�
 ${REVIEW_CONTRACT}`;
 }
 
-export function decideUserPrompt({ round, tasks, reviewSummary, artifactCount, blackboard }) {
+export function decideUserPrompt({
+  round, tasks, reviewSummary, artifactCount, blackboard,
+  objective = '', budget = {}, progress = {},
+}) {
   const taskLines = (tasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}: ${t.status}；备注 ${(t.notes || []).join('；') || '无'}`)
     .join('\n') || '（本轮无任务）';
+  const budgetLine = `软参考 ${budget.soft ?? '-'} 轮 / 安全阀 ${budget.hard ?? '-'} 轮；`
+    + `已用约 ${budget.elapsedMin ?? '-'} 分钟，剩余约 ${budget.remainingMin ?? '-'} 分钟`;
+  const progressLine = `已完成 ${progress.done ?? 0}，未闭合 ${progress.open ?? 0}，`
+    + `返工无进展 ${progress.rework ?? 0} 项，升级问题 ${progress.escalations ?? 0} 次，`
+    + `制作人仲裁 ${progress.arbitrations ?? 0} 次`;
   return `# 决策轮次
-第 ${round} 轮
+第 ${round} 轮（${budgetLine}）
+
+# 初始目标
+${objective || '（未提供额外目标，以计划目标为准）'}
+
+# 进度概览
+${progressLine}
 
 # 本轮任务与状态
 ${taskLines}
@@ -193,7 +209,7 @@ ${artifactCount}
 # 团队决策与约束
 ${blackboard}
 
-请判断是否继续下一轮。仍有未通过门禁的任务时必须 continue=true，并用 carry_over 明确续轮任务。
+请判断是否继续下一轮。收口与否由你决定，但必须在 summary 写清理由；选择继续时给出下一轮聚焦点与 carry_over。
 ${DECIDE_CONTRACT}`;
 }
 
