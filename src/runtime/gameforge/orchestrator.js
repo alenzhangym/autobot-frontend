@@ -177,6 +177,8 @@ export class Orchestrator extends EventEmitter {
     this.commitQueue = Promise.resolve();
     this.gitCommits = [];
     this.gitSkipped = [];
+    // 运行心跳定时器（run() 内启动，正常结束时清理）。
+    this.heartbeatTimer = null;
     this.profile = {};
     this.recon = null;
     this.projectBrief = '';
@@ -248,8 +250,51 @@ export class Orchestrator extends EventEmitter {
     this.emitEvent({ type: 'log', round: this.round, message });
   }
 
+  /**
+   * 运行心跳：进程被重启/杀掉时留下痕迹，下次启动可标记为 interrupted，
+   * 而不是让目录看起来「一直在跑」。心跳里带任务快照，便于中断后续跑。
+   */
+  writeHeartbeat() {
+    try {
+      this.store.writeJson('run-heartbeat.json', {
+        runId: this.runId,
+        project: this.workspace.root,
+        startedAt: this.startedAt / 1000,
+        updatedAt: Date.now() / 1000,
+        round: this.round,
+        phase: this.roundCtx ? this.roundCtx.phase : '',
+        status: this.status,
+        objective: this.config.objective || '',
+        baseRound: this.baseRound,
+        softRoundLimit: this.softRoundLimit,
+        hardRoundLimit: this.hardRoundLimit,
+        counts: {
+          tasks: this.tasks.size,
+          messages: this.bus.messages.size,
+          artifacts: this.artifacts.length,
+          llmCalls: this.llmCalls,
+        },
+        tasks: [...this.tasks.values()].map((t) => ({
+          id: t.id,
+          title: t.title,
+          owner: t.owner,
+          priority: t.priority,
+          status: t.status,
+          deps: t.deps || [],
+          detail: t.detail || '',
+          acceptance: t.acceptance || '',
+          notes: (t.notes || []).slice(-5),
+        })),
+      });
+    } catch { /* 心跳失败不影响运行 */ }
+  }
+
   async run() {
     this.log(`run=${this.runId} project=${this.workspace.root} mode=${this.hermes.config.mode} planner=${this.config.plannerMode}`);
+    // 每 20 秒刷新一次心跳；unref 避免它阻止进程退出。
+    this.heartbeatTimer = setInterval(() => this.writeHeartbeat(), 20000);
+    if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();
+    this.writeHeartbeat();
     this.profile = this.workspace.scan();
     this.projectBrief = this.workspace.brief(this.profile);
     this.store.writeJson('project.json', this.profile);
@@ -400,7 +445,13 @@ export class Orchestrator extends EventEmitter {
       this.caveats.push(this.stopReason);
       this.log(this.stopReason);
     } finally {
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
       try { this.hermes.stop(); } catch { /* ignore */ }
+      // 正常结束删除心跳；下次启动看到残留心跳即说明上次进程被中断。
+      try { fs.unlinkSync(path.join(this.runDir, 'run-heartbeat.json')); } catch { /* ignore */ }
     }
 
     const state = this.finalizeRun();
@@ -598,6 +649,31 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** 计划归一化：负责人校验、候选落地、预算裁剪、ID 分配与依赖解析。 */
+  /** 解析计划 notes 里「不派某角色」的声明，拦截与之矛盾的无前置任务。 */
+  dropContradictoryTasks(items, notes) {
+    const text = String(notes || '');
+    if (!text) return items;
+    const negated = new Set();
+    for (const roleId of this.pack.roleIds) {
+      const name = this.pack.roles[roleId]?.name || '';
+      for (const seg of text.split(/[。；;\n]/)) {
+        if (!seg.includes(roleId) && !(name && seg.includes(name))) continue;
+        if (/(不派|不派发|未派|无任务|无交付|不涉及|待下一轮|无需派)/.test(seg)) negated.add(roleId);
+      }
+    }
+    this.roundCtx.planNegatedRoles = negated;
+    if (!negated.size) return items;
+    return items.filter((item) => {
+      if (!negated.has(item.owner)) return true;
+      // 有依赖或高优先级的任务保留（可能是真需要该角色介入），只拦无前置的 P2 凑数任务。
+      if ((item.depsRaw || []).length || String(item.priority).toUpperCase() !== 'P2') return true;
+      this.roundCtx.caveats.push(
+        `计划自相矛盾：notes 声明本轮不派 ${item.owner}，却派了「${item.title}」，已拦截`,
+      );
+      return false;
+    });
+  }
+
   /** 已闭合任务简报：喂给制作人，避免把已完成的事重新派一遍。 */
   closedTaskBrief(limit = 40) {
     return [...this.tasks.values()]
@@ -716,6 +792,9 @@ export class Orchestrator extends EventEmitter {
       this.roundCtx.caveats.push(`本轮拦截 ${skippedClosed} 个已完成任务的重复派发，避免空转交接`);
     }
 
+    // 计划自洽：notes 声明「本轮不派某角色」时，不要再给它派无前置的凑数任务。
+    selected = this.dropContradictoryTasks(selected, obj && obj.notes);
+
     // B：单角色调用配额。角色每轮最多 maxCallsPerRolePerRound 次调用，
     // 超过配额的任务在计划阶段就顺延，而不是执行到一半耗尽预算、其他角色零执行。
     const roleQuota = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
@@ -751,6 +830,8 @@ export class Orchestrator extends EventEmitter {
     // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
     for (const roleId of this.pack.essentialRoles) {
       if (covered.has(roleId)) continue;
+      // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
+      if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
       if (selected.length >= maxTasks) break;
       // 配额已满的角色本轮不再补任务，否则补齐会把刚裁掉的任务又加回来。
       if ((roleLoad[roleId] || 0) >= roleQuota) continue;

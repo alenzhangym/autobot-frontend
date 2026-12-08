@@ -17,6 +17,54 @@ export class GameForgeManager {
     this.logger = logger;
   }
 
+  /**
+   * 服务重启会杀掉内存中的运行，run 目录只剩心跳文件。
+   * 这里把它标记为 interrupted（写 run.json），并补齐 backlog，便于直接续跑。
+   */
+  reapInterruptedRuns(projectDir) {
+    const runsRoot = path.join(projectDir, '.gameforge', 'runs');
+    if (!fs.existsSync(runsRoot)) return [];
+    const marked = [];
+    for (const name of fs.readdirSync(runsRoot)) {
+      const dir = path.join(runsRoot, name);
+      const heartbeatFile = path.join(dir, 'run-heartbeat.json');
+      const runFile = path.join(dir, 'run.json');
+      if (!fs.existsSync(heartbeatFile) || fs.existsSync(runFile)) continue;
+      try {
+        const hb = JSON.parse(fs.readFileSync(heartbeatFile, 'utf-8'));
+        const now = Date.now() / 1000;
+        const staleSec = Math.max(0, Math.round(now - Number(hb.updatedAt || now)));
+        const state = {
+          runId: hb.runId || name,
+          project: hb.project || projectDir,
+          status: 'interrupted',
+          stopReason: `服务重启/进程退出导致运行中断（最后心跳 ${staleSec}s 前，第 ${hb.round || 0} 轮 ${hb.phase || ''}）`,
+          roundsCompleted: Math.max(0, (Number(hb.round) || 1) - 1),
+          objective: hb.objective || '',
+          baseRound: hb.baseRound || 0,
+          maxRounds: hb.softRoundLimit || 0,
+          roundLimit: hb.hardRoundLimit || 0,
+          tasks: Array.isArray(hb.tasks) ? hb.tasks : [],
+          caveats: ['运行进程在结束前退出，未执行完的轮次需要续跑。'],
+          heartbeat: hb,
+          interruptedAt: now,
+        };
+        fs.writeFileSync(runFile, JSON.stringify(state, null, 2), 'utf-8');
+        const backlogFile = path.join(dir, 'backlog.json');
+        if (!fs.existsSync(backlogFile) && Array.isArray(hb.tasks) && hb.tasks.length) {
+          fs.writeFileSync(
+            backlogFile,
+            JSON.stringify({ round: hb.round || 0, tasks: hb.tasks }, null, 2),
+            'utf-8',
+          );
+        }
+        fs.unlinkSync(heartbeatFile);
+        marked.push(name);
+      } catch { /* 单个目录异常不影响启动 */ }
+    }
+    return marked;
+  }
+
   start({
     sessionId, projectDir, maxRounds = 3, objective = '', hermes = {}, backend = null,
     requirePlanApproval = false, autoApprove = false, plannerMode = 'local', title = '',
@@ -32,6 +80,11 @@ export class GameForgeManager {
     }
 
     const normalizedBackend = normalizeBackend(backend);
+    // 先把上次被重启/杀进程留下的运行标记为 interrupted，避免目录看起来一直在跑。
+    const interrupted = this.reapInterruptedRuns(projectDir);
+    if (interrupted.length) {
+      this.logger.warn?.(`[GameForge] 发现 ${interrupted.length} 个中断的运行，已标记 interrupted: ${interrupted.join(', ')}`);
+    }
     const runId = fixedRunId || `gf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const orchestrator = new Orchestrator({
       project: projectDir,
