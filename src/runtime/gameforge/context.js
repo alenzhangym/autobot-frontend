@@ -44,12 +44,25 @@ export class Blackboard {
     return added;
   }
 
-  digest(maxChars = 6000) {
+  digest(maxChars = 6000, { round = 0, maxValue = 240 } = {}) {
     if (this.entries.length === 0) return '（暂无团队决策与约束）';
     const label = { decision: '决策', constraint: '约束', fact: '事实', note: '备注', question: '待确认' };
-    const lines = this.entries.map(
-      (e) => `[${label[e.kind] || e.kind}] ${e.key}: ${e.value} (来源 ${e.source}, 第${e.round}轮)`,
-    );
+    // 长期有效的决策/约束/事实全保留；备注与待确认只留最近两轮，其余折叠成计数，
+    // 避免黑板随轮次增长把每次调用的 prompt 越撑越大。
+    const recentFrom = round > 0 ? round - 1 : 0;
+    const lines = [];
+    let omitted = 0;
+    for (const e of this.entries) {
+      const durable = e.kind === 'decision' || e.kind === 'constraint' || e.kind === 'fact';
+      const recent = round <= 0 || e.round >= recentFrom;
+      if (!durable && !recent) { omitted += 1; continue; }
+      const value = String(e.value || '');
+      lines.push(
+        `[${label[e.kind] || e.kind}] ${e.key}: `
+        + `${value.length > maxValue ? `${value.slice(0, maxValue)}…` : value} (来源 ${e.source}, 第${e.round}轮)`,
+      );
+    }
+    if (omitted > 0) lines.push(`（另有 ${omitted} 条较早的备注/待确认未展开）`);
     return truncate(lines.join('\n'), maxChars);
   }
 
@@ -136,7 +149,7 @@ export class ContextBuilder {
     if (upstream && upstream.length) {
       sections.push(['上游交付摘要', truncate(ContextBuilder.renderUpstream(upstream), caps.upstream)]);
     }
-    sections.push(['团队决策与约束', blackboard.digest(caps.blackboard)]);
+    sections.push(['团队决策与约束', blackboard.digest(caps.blackboard, { round })]);
     sections.push(['历史轮次记忆', ContextBuilder.renderHistory(roleState, caps.history)]);
     const ownArtifacts = (roleState.artifacts || []).slice(-12);
     sections.push(['你的历史产出索引', ownArtifacts.length ? ownArtifacts.join('\n') : '（暂无）']);

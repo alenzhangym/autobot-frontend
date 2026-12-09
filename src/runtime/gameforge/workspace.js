@@ -229,25 +229,20 @@ export class Workspace {
 
   brief(profile, maxChars = 9000) {
     const info = profile || this.scan();
+    // 只给「定位 + 关键入口」，目录树/清单正文/README 不再逐次注入：
+    // 角色需要细节时自行在工作目录里读取，避免每次调用重复携带数 KB 静态信息。
+    const top = (info.topEntries || []).slice(0, 12).map((e) => e.name).join(', ');
+    const manifestNames = Object.keys(info.manifests || {});
     const parts = [
       `项目名: ${info.name}`,
-      `路径: ${info.root}`,
-      `识别技术栈: ${(info.stacks || []).join(', ') || '未识别'}`,
+      `根目录: ${info.root}`,
+      `技术栈: ${(info.stacks || []).join(', ') || '未识别'}`,
       `文件总数(估算): ${info.fileTotal}`,
-      '顶层结构:',
-      ...(info.topEntries || []).slice(0, 30).map((e) => `  ${e.name}`),
-    ];
-    const manifestNames = Object.keys(info.manifests || {});
-    if (manifestNames.length) {
-      parts.push('关键清单文件（节选）:');
-      for (const name of manifestNames) {
-        parts.push(`--- ${name} ---\n${truncate(info.manifests[name], 1200)}`);
-      }
-    }
-    if (info.readme) parts.push(`--- README（节选） ---\n${truncate(info.readme, 2400)}`);
-    parts.push('目录树（节选）:');
-    parts.push(...(info.tree || []).slice(0, 160));
-    return truncate(parts.join('\n'), maxChars);
+      `顶层条目(前12): ${top || '（无）'}`,
+      manifestNames.length ? `关键清单: ${manifestNames.join(', ')}` : '',
+      '需要更细的目录结构、依赖版本或入口文件时，请直接在该根目录读取（ls / README / 清单文件），不要仅凭概况推断。',
+    ].filter(Boolean);
+    return truncate(parts.join('\n'), Math.min(maxChars, 800));
   }
 }
 

@@ -183,11 +183,7 @@ ${PLAN_CONTRACT}`;
 
 export function roleUserPrompt({ contextText, role, task }) {
   const taskHint = task ? '完成本轮任务' : '只处理收件箱问题';
-  const duties = (role.deliverables || []).map((d) => `- ${d}`).join('\n') || '- 按角色定位交付';
   return `${contextText}
-
-# 你的职责范围
-${duties}
 
 请${taskHint}，并按契约输出 JSON。
 ${ROLE_CONTRACT}`;
@@ -201,7 +197,15 @@ export function reviewUserPrompt({ round, tasks, artifacts, blackboard }) {
     + `- 证据: ${renderEvidence(task.evidence)}\n`
     + `- 备注: ${(task.notes || []).join('；') || '（无）'}`
   ));
-  const artifactBlocks = Object.entries(artifacts || {}).map(([p, content]) => `--- ${p} ---\n${content}`);
+  // 单份交付物超过 6KB 时只注入节选与章节索引，避免评审 prompt 被长文档全文淹没；
+  // 需要逐条核对细节时，评审角色可自行读取交付物文件。
+  const artifactBlocks = Object.entries(artifacts || {}).map(([p, content]) => {
+    const text = String(content || '');
+    if (text.length <= 6000) return `--- ${p} ---\n${text}`;
+    const headings = text.split('\n').filter((line) => /^#{1,3} /.test(line)).slice(0, 24).join('\n');
+    return `--- ${p} ---\n（全文 ${text.length} 字符：以下为节选与章节索引；核对细节请直接读取该文件）\n`
+      + `${text.slice(0, 3000)}\n\n## 章节索引\n${headings || '（无章节标题）'}`;
+  });
   return `# 评审轮次
 第 ${round} 轮
 

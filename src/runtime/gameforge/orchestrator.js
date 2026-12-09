@@ -564,7 +564,7 @@ export class Orchestrator extends EventEmitter {
         round,
         maxRounds: this.softRoundLimit,
         projectBrief: this.projectBrief,
-        blackboard: this.blackboard.digest(),
+        blackboard: this.blackboard.digest(6000, { round }),
         openTasks,
         executionRoles: this.pack.executionRoles(),
         history,
@@ -621,7 +621,7 @@ export class Orchestrator extends EventEmitter {
           objective: this.config.objective || '',
           projectBrief: this.projectBrief,
           projectProfile: this.profileMeta(),
-          blackboard: this.blackboard.digest(),
+          blackboard: this.blackboard.digest(6000, { round }),
           openTasks: openTasks.map(taskToDict),
           history,
           roles,
@@ -1901,7 +1901,7 @@ export class Orchestrator extends EventEmitter {
         round,
         tasks: candidates,
         artifacts: boundedArtifacts(artifacts, 24000),
-        blackboard: this.blackboard.digest(3000),
+        blackboard: this.blackboard.digest(3000, { round }),
       });
       const result = await this.callLlm(round, 'review', reviewerId, system, user, {
         phase: 'review', round, role: reviewerId, temperature: reviewer.temperature,
@@ -2073,7 +2073,7 @@ export class Orchestrator extends EventEmitter {
       tasks: allTasks,
       reviewSummary: review.summary || '',
       artifactCount: this.roundCtx.artifacts.length,
-      blackboard: this.blackboard.digest(3000),
+      blackboard: this.blackboard.digest(3000, { round }),
       objective: this.config.objective || '',
       budget: {
         soft: this.softRoundLimit,

@@ -193,8 +193,10 @@ export function runRecon(workspace, { maxFiles = 400, maxMarkers = 24 } = {}) {
   };
 }
 
-/** 把侦察结果压成提示词里的候选清单（任务只能从这里选）。 */
-export function renderReconBrief(recon, maxChars = 6000) {
+/** 把侦察结果压成提示词里的候选清单（任务只能从这里选）。
+ *  只给 Top 12 的索引（标题+文件:行），完整候选留在 recon.json 供角色自行读取，
+ *  避免 40 条长标题把制作人首轮 prompt 吃掉近一半。 */
+export function renderReconBrief(recon, maxChars = 2500) {
   if (!recon) return '（本轮未执行现场侦察）';
   const head = [
     `扫描源文件 ${recon.scannedFiles} 个，跳过 ${recon.skippedFiles} 个；`
@@ -202,16 +204,19 @@ export function renderReconBrief(recon, maxChars = 6000) {
     recon.testGap ? '未发现测试文件：验收必须显式说明如何验证。' : '已发现测试文件。',
     '构建告警：只读侦察不执行构建，已改为检查构建/测试脚本是否存在（缺脚本本身就是风险项）。',
     recon.commits && recon.commits.length
-      ? `最近提交：\n${recon.commits.slice(0, 8).map((c) => `- ${c}`).join('\n')}`
+      ? `最近提交：\n${recon.commits.slice(0, 3).map((c) => `- ${c}`).join('\n')}`
       : '最近提交：（无 git 历史）',
   ];
-  const list = (recon.candidates || []).map((c) => (
-    `- ${c.id} [${c.severity}/${c.kind}] ${c.title}`
+  const all = recon.candidates || [];
+  const list = all.slice(0, 12).map((c) => (
+    `- ${c.id} [${c.severity}/${c.kind}] ${trimSnippet(c.title, 48)}`
     + `${c.file ? ` @ ${c.file}${c.line ? `:${c.line}` : ''}` : ''}`
-    + `（建议负责人 ${c.owner}）`
   ));
   const body = list.length ? list.join('\n') : '（清单为空：项目未发现明显问题，可只做复核与收口）';
-  const text = `${head.join('\n')}\n\n## 候选清单\n${body}`;
+  const more = all.length > 12
+    ? `\n（另有 ${all.length - 12} 条候选未展开，完整清单见 recon.json；需要细节时按文件自行读取）`
+    : '';
+  const text = `${head.join('\n')}\n\n## 候选清单（Top 12）\n${body}${more}`;
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n...[候选清单已截断]` : text;
 }
 
