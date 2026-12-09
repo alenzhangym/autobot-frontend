@@ -14,6 +14,11 @@ export function linkDependencies(tasks, caveats = []) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const byTitle = new Map(tasks.map((t) => [normalizeTitle(t.title), t]));
   for (const task of tasks) {
+    // 复用的历史任务没有 depsRaw：保留它原有依赖，别被本轮解析清空。
+    if (!Array.isArray(task.depsRaw)) {
+      task.deps = (task.deps || []).slice();
+      continue;
+    }
     const resolved = [];
     for (const ref of task.depsRaw || []) {
       const target = resolveRef(ref, tasks, byId, byTitle);

@@ -26,6 +26,29 @@ export async function isGitRepo(cwd) {
 }
 
 /**
+ * 声明文件是否已经在 HEAD 里（识别"角色已按约定自行提交"）。
+ *
+ * <p>角色先自行 commit 时工作树是干净的，commitFiles 会返回 skipped='clean'。
+ * 但那不等于"没提交"：若这些文件都出现在已有提交里，就应当按已提交记录，
+ * 否则运行摘要会显示 0 次提交、消息泳道缺提交记录，与实际 git log 不符。
+ *
+ * 返回 { hash, files }；任一文件查不到提交（未跟踪/从未提交）时 hash 为空。
+ */
+export async function filesInHead(cwd, files) {
+  const unique = [...new Set((files || []).map((f) => String(f || '').trim()).filter(Boolean))];
+  if (unique.length === 0) return { hash: '', files: [] };
+  if (!(await isGitRepo(cwd))) return { hash: '', files: [] };
+  const hashes = [];
+  for (const file of unique) {
+    const result = await runGit(cwd, ['log', '-1', '--format=%h', '--', file], 20000);
+    const hash = result.ok ? result.stdout.trim().split('\n')[0] : '';
+    if (!hash) return { hash: '', files: [] };
+    hashes.push(hash);
+  }
+  return { hash: hashes[0], files: unique, hashes };
+}
+
+/**
  * 提交声明过的文件。
  * 返回：
  * - { committed: true, hash, files, stat }

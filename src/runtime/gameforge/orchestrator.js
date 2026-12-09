@@ -18,9 +18,9 @@ import { RunStore } from './store.js';
 import { Workspace, WorkspaceError, truncate } from './workspace.js';
 import { renderFinalReport, renderRoundReport } from './report.js';
 import * as prompts from './prompts.js';
-import { describeTasks, linkDependencies, blockedDeps, readyTasks } from './dag.js';
+import { describeTasks, linkDependencies, blockedDeps, readyTasks, isReady } from './dag.js';
 import { buildResultEnvelope, validateResult } from './models.js';
-import { commitFiles as gitCommitFiles, isGitRepo } from './git.js';
+import { commitFiles as gitCommitFiles, isGitRepo, filesInHead } from './git.js';
 import { runRecon, renderReconBrief } from './recon.js';
 
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
@@ -769,6 +769,14 @@ export class Orchestrator extends EventEmitter {
       const reuse = item.reuseTaskId ? byId.get(item.reuseTaskId) : null;
       const prevOpen = (reuse && isOpen(reuse)) ? reuse : openByFp.get(fp);
       if (prevOpen) {
+        // 复用一个阻塞任务时必须先解除阻塞：调度器会跳过 blocked 任务，
+        // 只把它留在列表里会导致「每轮沿用同一任务、却永远拿不到执行位」的空转。
+        if (prevOpen.status === 'blocked') {
+          prevOpen.status = 'todo';
+          prevOpen.roundClosed = 0;
+          appendNote(prevOpen, `第${round}轮计划复用，解除阻塞待执行`);
+          this.roundCtx.caveats.push(`复用的阻塞任务 ${prevOpen.id} 已解除阻塞，本轮回待执行`);
+        }
         // 沿用未闭合任务，但把计划里更完整的说明/验收补进去，避免丢掉新信息。
         if (item.detail && !prevOpen.detail.includes(item.detail)) {
           prevOpen.detail = `${prevOpen.detail}\n补充：${item.detail}`.slice(0, 4000);
@@ -1077,6 +1085,8 @@ export class Orchestrator extends EventEmitter {
   async runSchedule(round) {
     // P2-1：先把超时未答的问题升级给制作人，让它们在本轮就有机会被处理。
     this.escalateStaleQuestions(round);
+    // 前置已满足的阻塞任务先回到待执行队列，否则会被下面的调度过滤永久跳过。
+    this.reviveBlockedTasks(round);
     const handledQuestions = new Set();
     // D：不同角色的任务可并发执行；同一角色仍串行，避免同名 hermes 会话冲突。
     const concurrency = Math.max(1, Number(this.config.maxConcurrentRolesPerRound) || 2);
@@ -1292,6 +1302,28 @@ export class Orchestrator extends EventEmitter {
       type: 'agent', round, phase: 'execute', role: 'system', roleName: '系统',
       text: `第${round}轮 · 执行 · ${role.name}${task ? `：${task.title}` : '：答疑'}`,
     });
+  }
+
+  /**
+   * blocked 任务复活：前置已经全部完成（且不是被人工终止）的阻塞任务重新回到 todo。
+   *
+   * <p>blocked 有三个来源：依赖里有失败/阻塞任务、角色自判 blocked（例如执行时前置还没落地）、
+   * 调用失败。调度器只执行非 blocked 任务，如果不复活，这些任务会在后续每轮被静默跳过 ——
+   * 制作人复用同一个任务也永远拿不到执行位（线上曾连续 5 轮空转后带缺口收口）。
+   */
+  reviveBlockedTasks(round) {
+    const all = [...this.tasks.values()];
+    const byId = new Map(all.map((t) => [t.id, t]));
+    for (const task of all) {
+      if (task.status !== 'blocked') continue;
+      // 上游仍是失败/阻塞状态时保持阻塞，等上游先解决。
+      if (!isReady(task, byId)) continue;
+      task.status = 'todo';
+      task.roundClosed = 0;
+      appendNote(task, `第${round}轮前置已满足，从阻塞恢复待执行`);
+      this.roundCtx.caveats.push(`任务 ${task.id}「${task.title}」前置已满足，已从阻塞恢复待执行`);
+      this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
+    }
   }
 
   /** 依赖里出现失败/阻塞任务时，把下游任务一并标记阻塞。 */
@@ -1651,7 +1683,26 @@ export class Orchestrator extends EventEmitter {
         this.roundCtx.caveats.push('项目未初始化 git，源码改动暂未提交；角色可在职责范围内自行 git init 建立基线。');
         this.emitEvent({ type: 'git.missing', round, role: roleId, taskId: task.id });
       }
-    } else if (outcome.skipped !== 'clean') {
+    } else if (outcome.skipped === 'clean') {
+      // 工作树干净有两种可能：角色已按约定自行提交，或者真的什么都没改。
+      // 先确认声明文件已在 HEAD 里，是就按「已提交」记账，避免运行摘要显示 0 次提交、
+      // 消息泳道缺提交记录，与实际 git log 不符。
+      const inHead = await filesInHead(this.workspace.root, files);
+      if (inHead.hash) {
+        this.gitCommits.push({
+          round, taskId: task.id, role: roleId, hash: inHead.hash, files: inHead.files,
+        });
+        this.emitEvent({
+          type: 'git.committed', round, taskId: task.id, role: roleId,
+          hash: inHead.hash, files: inHead.files,
+        });
+        this.log(`[${round}] ${roleId} ${task.id} 的改动已在 HEAD ${inHead.hash}（角色自行提交）`);
+      } else {
+        this.gitSkipped.push({
+          round, taskId: task.id, role: roleId, reason: 'clean', detail: '工作树干净且声明文件不在 HEAD',
+        });
+      }
+    } else {
       this.gitSkipped.push({
         round, taskId: task.id, role: roleId, reason: outcome.skipped, detail: outcome.reason || '',
       });
