@@ -28,7 +28,6 @@ const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 };
 /** 各阶段 JSON 契约的关键字段：解析时按这些字段挑对象，缺字段视为解析失败。 */
 const PLAN_KEYS = ['goal', 'tasks'];
 const ROLE_KEYS = ['summary', 'artifacts', 'evidence', 'task_status', 'messages'];
-const REVIEW_KEYS = ['verdicts', 'summary'];
 const DECIDE_KEYS = ['continue', 'summary', 'carry_over'];
 
 /**
@@ -1894,25 +1893,37 @@ export class Orchestrator extends EventEmitter {
     const allVerdicts = [];
     let fallback = false;
     const summaries = [];
+    // 只把「候选任务自己的交付物」发给评审，总量 12KB 封顶：评审被全量产物淹没时
+    // 最容易出现输出格式漂移（第 2 轮 review prompt 曾达 49KB）。
+    const relatedArtifacts = {};
+    for (const task of candidates) {
+      for (const p of (task.artifacts || [])) if (artifacts[p]) relatedArtifacts[p] = artifacts[p];
+    }
+    const artifactPool = Object.keys(relatedArtifacts).length ? relatedArtifacts : artifacts;
     for (const reviewerId of this.pack.reviewers) {
       const reviewer = this.pack.roles[reviewerId];
       const system = prompts.systemPrompt(reviewer, this.pack.charter(reviewerId), this.pack.roleIds);
       const user = prompts.reviewUserPrompt({
         round,
         tasks: candidates,
-        artifacts: boundedArtifacts(artifacts, 24000),
+        artifacts: boundedArtifacts(artifactPool, 12000),
         blackboard: this.blackboard.digest(3000, { round }),
       });
       const result = await this.callLlm(round, 'review', reviewerId, system, user, {
         phase: 'review', round, role: reviewerId, temperature: reviewer.temperature,
         tasks: candidates.map(taskToDict), profile: this.profileMeta(),
       }, reviewer);
-      const obj = result.ok ? prompts.parseJsonLoose(result.text, REVIEW_KEYS) : null;
-      if (!prompts.hasContractField(obj, REVIEW_KEYS)) {
+      // 容错：标准 {summary,verdicts}、裸 verdict 数组、单个 verdict 都接受（见 parseReviewLoose）。
+      const obj = result.ok ? prompts.parseReviewLoose(result.text) : null;
+      if (!obj) {
         fallback = true;
         this.reviewFallbacks += 1;
         this.roundCtx.caveats.push(`评审输出不可解析，任务保持未闭合：${(result.error || '').slice(0, 160)}`);
+        // 兜底只补「尚无任何评审结论」的任务：另一位评审已判 pass 时，
+        // 不能因为一次格式错误把整轮任务全部拖回 partial。
+        const covered = new Set(allVerdicts.map((v) => v.task_id));
         for (const task of candidates) {
+          if (covered.has(task.id)) continue;
           allVerdicts.push({
             task_id: task.id, status: 'partial', reason: '评审未返回可解析结论',
             defects: ['缺少有效评审证据'], reviewer: reviewerId,

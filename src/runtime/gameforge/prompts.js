@@ -69,7 +69,9 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 - file 证据的路径必须真实存在于项目内，行号必须能核对；不得编造路径、命令或输出。
 - artifact 证据必须是本次 artifacts 中真实产出的文件。
 - changes 是你声明要提交的源码文件集合：系统会按这个列表执行 git add（不改动其它文件），所以要写全、不要写无关文件。
-- 需要读取代码时，把路径放进 read_requests，系统会读取后再给你一次作答机会。`;
+- 需要读取代码时，把路径放进 read_requests，系统会读取后再给你一次作答机会。
+- 最终回复必须是一个 JSON 对象（可放在 \`\`\`json 代码块里）：不要把命令/diff/文件预览当成最终输出，也不要输出多个并列对象。
+- 证据里的命令输出、diff、文件内容都要作为字符串写进 evidence 字段，换行写成 \\n，不要留下会破坏 JSON 的裸换行。`;
 
 export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
 只输出如下 JSON：
@@ -84,7 +86,8 @@ export const REVIEW_CONTRACT = `# 输出契约（评审阶段）
 - 任务没有可核对证据时一律判 partial，并在 evidence_check 中写明缺少什么证据。
 - 有源码改动（changes 非空）但没有任何 git 提交证据时判 partial，并要求补齐提交记录。
 - 接入/联调/验证/回归类任务若完全没有引用上游任务的交付（结果文件、变更文件或证据），判 partial。
-- 证据与结论矛盾时必须判 fail 并指出矛盾点。`;
+- 证据与结论矛盾时必须判 fail 并指出矛盾点。
+- 最终必须输出一个 JSON 对象，包含 summary 与 verdicts 数组；不得只输出单个 verdict 或裸数组。`;
 
 export const DECIDE_CONTRACT = `# 输出契约（决策阶段）
 只输出如下 JSON：
@@ -296,6 +299,9 @@ export function parseJsonLoose(text, preferKeys = []) {
       bestScore = score;
     }
   }
+  // 没有任何对象命中契约字段时不要返回「随便一个 JSON」：调用方会把它当契约解析，
+  // 结果把工具块 / 单个 verdict 误当成完整回答。
+  if (wanted.length && bestScore <= 0) return null;
   return best;
 }
 
@@ -429,15 +435,56 @@ export function normalizeEvidence(items) {
   return result;
 }
 
-export function renderEvidence(evidence) {
-  const items = evidence || [];
+export function renderEvidence(evidence, maxItems = 8, maxChars = 220) {
+  const items = (evidence || []).slice(0, maxItems);
   if (!items.length) return '（无证据）';
+  const clip = (value) => {
+    const text = String(value || '');
+    return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+  };
   return items.map((ev) => {
     if (ev.kind === 'file') return `文件 ${ev.path}${ev.lines ? `:${ev.lines}` : ''}`;
-    if (ev.kind === 'command') return `命令 \`${ev.command}\` → ${ev.output || '（无输出摘要）'}`;
+    if (ev.kind === 'command') return `命令 \`${clip(ev.command)}\` → ${clip(ev.output || '（无输出摘要）')}`;
     if (ev.kind === 'artifact') return `交付物 ${ev.name}`;
-    return ev.note || '（说明）';
+    return clip(ev.note || '（说明）');
   }).join('；');
+}
+
+/** 把评审输出统一成 { summary, verdicts }：兼容标准对象、裸数组、单个 verdict。
+ *  模型偶尔只输出「一个 verdict 对象」或「verdict 数组」，不应因此作废整次评审。 */
+export function normalizeReviewShape(obj) {
+  if (!obj) return null;
+  const pick = (items) => (Array.isArray(items)
+    ? items.filter((v) => v && typeof v === 'object' && (v.task_id || v.id))
+    : []);
+  if (Array.isArray(obj)) {
+    const verdicts = pick(obj);
+    return verdicts.length ? { summary: '', verdicts } : null;
+  }
+  if (Array.isArray(obj.verdicts)) {
+    return { summary: String(obj.summary || ''), verdicts: obj.verdicts };
+  }
+  if (obj.task_id || obj.status) {
+    const verdicts = pick([obj]);
+    return verdicts.length ? { summary: String(obj.summary || ''), verdicts } : null;
+  }
+  return null;
+}
+
+/** 评审专用解析：先按标准契约找对象，找不到再把文本里的 verdict 形态聚合成一份。
+ *  这样「只给裸 verdict」或「输出多个独立 verdict」不会让任务全部掉进兜底 partial。 */
+export function parseReviewLoose(text) {
+  const direct = parseJsonLoose(text, ['verdicts', 'summary']);
+  const shaped = normalizeReviewShape(direct);
+  if (shaped) return shaped;
+  const clean = stripAnsi(String(text || ''));
+  const verdicts = [];
+  for (const obj of collectJsonObjects(clean)) {
+    const one = normalizeReviewShape(obj);
+    if (one) verdicts.push(...one.verdicts);
+  }
+  if (!verdicts.length) return null;
+  return { summary: '', verdicts };
 }
 
 export function normalizeReviewOutput(obj) {
