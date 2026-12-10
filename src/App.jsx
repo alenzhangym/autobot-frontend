@@ -3317,6 +3317,28 @@ function App() {
 
   /** 启动一次多角色运行：显式传 sid，便于 /new 切换会话后立刻用新会话启动。 */
   const launchGameforgeRun = async ({ sid, objective, title }) => {
+    // 上一轮已收口且无未闭合任务时，再启动通常只是重复复核：先确认一次，避免空转。
+    try {
+      const res = await fetch(`${getLocalAgentBaseUrl()}/api/gameforge/sessions/${encodeURIComponent(sid)}`)
+      if (res.ok) {
+        const info = await res.json()
+        const tasks = Array.isArray(info?.state?.tasks) ? info.state.tasks : []
+        const openCount = tasks.filter(t => ['todo', 'in_progress', 'review', 'partial', 'blocked'].includes(t.status)).length
+        if (info?.status === 'converged' && tasks.length > 0 && openCount === 0) {
+          const proceed = await new Promise((resolve) => {
+            Modal.confirm({
+              title: '上一轮已收口，是否再跑一轮？',
+              content: '该会话最近一次运行已 converged，且没有未闭合任务；继续通常只会重复复核，不产生实际改动。',
+              okText: '仍然运行',
+              cancelText: '取消',
+              onOk: () => resolve(true),
+              onCancel: () => resolve(false),
+            })
+          })
+          if (!proceed) return
+        }
+      }
+    } catch { /* 查询失败不阻塞启动 */ }
     const base = getLocalAgentBaseUrl()
     setInput('')
     setIsLoading(true)

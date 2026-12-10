@@ -181,6 +181,9 @@ export class Orchestrator extends EventEmitter {
     this.heartbeatTimer = null;
     this.profile = {};
     this.recon = null;
+    // 已被制作人在 decisions 里点名裁决过的侦察候选（处理/不做/顺延均算），
+    // 用于收尾时区分「还有候选没被看过」与「已逐条裁决」。
+    this.reconRuled = new Set();
     this.projectBrief = '';
     this.startedAt = Date.now();
     this.round = 0;
@@ -685,6 +688,13 @@ export class Orchestrator extends EventEmitter {
   normalizePlan(round, obj, openTasks, source) {
     const producer = this.pack.roles[this.pack.planner];
     const goal = String(obj.goal || '').trim() || `第${round}轮优化`;
+    // 制作人在 decisions 里点名候选（处理/不做/顺延都算）即视为已裁决。
+    const decisionText = [goal, ...(Array.isArray(obj.decisions)
+      ? obj.decisions.map((d) => (typeof d === 'string' ? d : JSON.stringify(d)))
+      : [])].join('\n');
+    for (const cand of (this.recon?.candidates || [])) {
+      if (decisionText.includes(cand.id)) this.reconRuled.add(cand.id);
+    }
     const validRecon = new Set((this.recon?.candidates || []).map((c) => c.id));
     const raw = [];
     for (const item of obj.tasks || []) {
@@ -2332,7 +2342,20 @@ export class Orchestrator extends EventEmitter {
     }
     if (this.remotePlanErrors) caveats.push(`服务端规划不可用 ${this.remotePlanErrors} 次，已回退本机 hermes 规划。`);
     if (this.recon && this.recon.candidates.length) {
-      caveats.push(`现场侦察候选 ${this.recon.candidates.length} 条，未闭环的候选会留在后续轮次继续处理。`);
+      // 已派任务的候选算闭环；未派任务但被制作人在 decisions 里裁决过的也算。
+      // 只有「既没派任务、也没被裁决」的候选才提示，便于下一轮明确处理或明确不做。
+      const used = new Set();
+      for (const task of this.tasks.values()) {
+        for (const id of (task.reconRefs || [])) used.add(String(id));
+      }
+      const pending = this.recon.candidates
+        .map((c) => c.id)
+        .filter((id) => !used.has(id) && !this.reconRuled.has(id));
+      if (pending.length) {
+        caveats.push(`侦察候选仍有 ${pending.length} 条未裁决：${pending.slice(0, 12).join('、')}${pending.length > 12 ? ' 等' : ''}；请在制作人 decisions 中写明处理/不做/顺延理由。`);
+      } else {
+        caveats.push(`现场侦察候选 ${this.recon.candidates.length} 条已全部裁决（已派任务或明确不做）。`);
+      }
     }
 
     const state = {
