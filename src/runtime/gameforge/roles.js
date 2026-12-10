@@ -213,7 +213,8 @@ const ROLE_PACKS = {
         'ui_engineer', 'artist', 'audio', 'qa', 'ops',
       ],
       // 每轮必须覆盖的核心角色；其余角色有明确交付才派任务，避免硬凑任务把预算耗光。
-      essentialRoles: ['designer', 'server_engineer', 'client_engineer', 'qa'],
+      // content 纳入核心：内容广度是长期维度，不纳入时补齐机制永远轮不到它。
+      essentialRoles: ['content', 'designer', 'server_engineer', 'client_engineer', 'qa'],
     },
     charters: {
       producer: PRODUCER_CHARTER,

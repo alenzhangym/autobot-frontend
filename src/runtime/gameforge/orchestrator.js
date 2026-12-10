@@ -75,6 +75,9 @@ export class Orchestrator extends EventEmitter {
       maxTasksPerRound: 0,
       maxRoleCallsPerRound: 0,
       maxCallsPerRolePerRound: 4,
+      // 计划宽度：非复审/收口轮尽量覆盖多个角色；非核心角色按轮转周期补位。
+      minTaskOwners: 3,
+      roleRotationRounds: 3,
       // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
       requirePlanApproval: false,
@@ -859,10 +862,14 @@ export class Orchestrator extends EventEmitter {
       // 本轮已有真实任务时最多补 2 个角色任务；空计划（非收口轮）补满核心角色，
       // 既避免把 2 个任务的实施轮撑成 5 个模板任务，也不至于让空白计划只补 1 个。
       const backfillLimit = raw.length === 0 ? this.pack.essentialRoles.length : 2;
+      // 宽度下限：非复审/收口轮尽量让任务覆盖多个角色（默认 3），避免长期只有 1-2 个角色在动。
+      const wideRound = !/复审|复核|审计|评估|收口/.test(goal);
+      const minOwners = wideRound ? Math.max(1, Number(this.config.minTaskOwners) || 3) : 1;
+      const ownerCount = () => new Set(selected.map((t) => t.owner)).size;
       // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
       // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
       for (const roleId of this.pack.essentialRoles) {
-        if (filled.length >= backfillLimit) break;
+        if (filled.length >= backfillLimit && ownerCount() >= minOwners) break;
         if (covered.has(roleId)) continue;
         // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
         if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
@@ -886,6 +893,38 @@ export class Orchestrator extends EventEmitter {
         covered.add(roleId);
         roleLoad[roleId] = (roleLoad[roleId] || 0) + 1;
         filled.push(role.name);
+      }
+      // 角色轮转：audio/ops/ui/artist 等非核心角色长期不被派任务，「多方面」会永远是四个核心角色。
+      // 距上次派任务超过 roleRotationRounds 轮（或从未派过且已过首轮）时，额外补 1 个模板任务。
+      const rotationRounds = Math.max(2, Number(this.config.roleRotationRounds) || 3);
+      const rotationLimit = backfillLimit + 1;
+      for (const roleId of this.pack.executionOrder) {
+        if (filled.length >= rotationLimit) break;
+        if (this.pack.essentialRoles.includes(roleId) || covered.has(roleId)) continue;
+        if (roleId === this.pack.planner || roleId === this.pack.decider) continue;
+        if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
+        if (selected.length >= maxTasks) break;
+        if ((roleLoad[roleId] || 0) >= roleQuota) continue;
+        const lastRound = [...this.tasks.values()]
+          .filter((t) => t.owner === roleId)
+          .reduce((max, t) => Math.max(max, Number(t.roundCreated) || 0), 0);
+        const due = lastRound === 0 ? round >= 2 : round - lastRound >= rotationRounds;
+        if (!due) continue;
+        const role = this.pack.roles[roleId];
+        const deliverable = (role.deliverables && role.deliverables[0]) || '本轮交付';
+        selected.push({
+          title: `${role.name}：${deliverable}`,
+          owner: roleId,
+          detail: `围绕本轮目标「${goal}」产出${deliverable}（角色轮转，避免长期只有核心角色在交付）。`,
+          acceptance: `交付物覆盖「${deliverable}」，并附文件+行号或命令输出作为证据。`,
+          priority: 'P2',
+          backfilled: true,
+          depsRaw: [],
+          reconRefs: [],
+        });
+        covered.add(roleId);
+        roleLoad[roleId] = (roleLoad[roleId] || 0) + 1;
+        filled.push(`${role.name}（轮转）`);
       }
     }
     if (filled.length) {
