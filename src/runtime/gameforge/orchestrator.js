@@ -829,34 +829,42 @@ export class Orchestrator extends EventEmitter {
 
     // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
     // 已有未闭合任务的角色视为已覆盖，不再补一条重复任务。
+    // 例外：收口复核轮（计划为空且明确「无新增实施任务/收口」）不补齐——
+    // 否则每次收口都会多出 4 份 run/ 模板文档，既不入 git 也没有实际收益。
+    const planText = `${goal}\n${Array.isArray(obj.decisions) ? obj.decisions.join('\n') : ''}`;
+    const closeoutRound = raw.length === 0 && /收口|收尾|无新增实施任务|无需实施|仅复核/.test(planText);
     const covered = new Set(selected.map((t) => t.owner));
     for (const task of this.tasks.values()) {
       if (isOpen(task)) covered.add(task.owner);
     }
     const filled = [];
-    // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
-    // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
-    for (const roleId of this.pack.essentialRoles) {
-      if (covered.has(roleId)) continue;
-      // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
-      if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
-      if (selected.length >= maxTasks) break;
-      // 配额已满的角色本轮不再补任务，否则补齐会把刚裁掉的任务又加回来。
-      if ((roleLoad[roleId] || 0) >= roleQuota) continue;
-      const role = this.pack.roles[roleId];
-      const deliverable = (role.deliverables && role.deliverables[0]) || '本轮交付';
-      selected.push({
-        title: `${role.name}：${deliverable}`,
-        owner: roleId,
-        detail: `围绕本轮目标「${goal}」产出${deliverable}。`,
-        acceptance: `交付物覆盖「${deliverable}」，并附文件+行号或命令输出作为证据。`,
-        priority: 'P2',
-        depsRaw: [],
-        reconRefs: [],
-      });
-      covered.add(roleId);
-      roleLoad[roleId] = (roleLoad[roleId] || 0) + 1;
-      filled.push(role.name);
+    if (closeoutRound) {
+      this.roundCtx.caveats.push('收口复核轮：计划为空且制作人已声明收口，跳过角色模板补齐');
+    } else {
+      // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
+      // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
+      for (const roleId of this.pack.essentialRoles) {
+        if (covered.has(roleId)) continue;
+        // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
+        if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
+        if (selected.length >= maxTasks) break;
+        // 配额已满的角色本轮不再补任务，否则补齐会把刚裁掉的任务又加回来。
+        if ((roleLoad[roleId] || 0) >= roleQuota) continue;
+        const role = this.pack.roles[roleId];
+        const deliverable = (role.deliverables && role.deliverables[0]) || '本轮交付';
+        selected.push({
+          title: `${role.name}：${deliverable}`,
+          owner: roleId,
+          detail: `围绕本轮目标「${goal}」产出${deliverable}。`,
+          acceptance: `交付物覆盖「${deliverable}」，并附文件+行号或命令输出作为证据。`,
+          priority: 'P2',
+          depsRaw: [],
+          reconRefs: [],
+        });
+        covered.add(roleId);
+        roleLoad[roleId] = (roleLoad[roleId] || 0) + 1;
+        filled.push(role.name);
+      }
     }
     if (filled.length) {
       this.roundCtx.caveats.push(`计划未覆盖全部角色，已为 ${filled.join('、')} 补齐任务`);
