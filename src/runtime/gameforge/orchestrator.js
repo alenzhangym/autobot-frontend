@@ -74,7 +74,7 @@ export class Orchestrator extends EventEmitter {
       // 0 表示按角色数量自适应（见构造函数），显式传值则以传入为准。
       maxTasksPerRound: 0,
       maxRoleCallsPerRound: 0,
-      maxCallsPerRolePerRound: 3,
+      maxCallsPerRolePerRound: 4,
       // 计划确认：默认要用户先确认再执行，超时自动放行（fail-open）
       // 制作人出计划后直接下发执行，不再等待用户逐轮确认（需要时可显式打开）。
       requirePlanApproval: false,
@@ -819,7 +819,7 @@ export class Orchestrator extends EventEmitter {
 
     // B：单角色调用配额。角色每轮最多 maxCallsPerRolePerRound 次调用，
     // 超过配额的任务在计划阶段就顺延，而不是执行到一半耗尽预算、其他角色零执行。
-    const roleQuota = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    const roleQuota = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 4);
     const roleLoad = {};
     for (const task of this.tasks.values()) {
       if (isOpen(task)) roleLoad[task.owner] = (roleLoad[task.owner] || 0) + 1;
@@ -855,8 +855,9 @@ export class Orchestrator extends EventEmitter {
     if (closeoutRound) {
       this.roundCtx.caveats.push('收口复核轮：计划为空且制作人已声明收口，跳过角色模板补齐');
     } else {
-      // 本轮已有真实任务时最多补 1 个角色任务，避免把 2 个任务的实施轮撑成 5 个模板任务。
-      const backfillLimit = raw.length > 0 ? 1 : this.pack.essentialRoles.length;
+      // 本轮已有真实任务时最多补 2 个角色任务；空计划（非收口轮）补满核心角色，
+      // 既避免把 2 个任务的实施轮撑成 5 个模板任务，也不至于让空白计划只补 1 个。
+      const backfillLimit = raw.length === 0 ? this.pack.essentialRoles.length : 2;
       // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
       // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
       for (const roleId of this.pack.essentialRoles) {
@@ -1171,7 +1172,7 @@ export class Orchestrator extends EventEmitter {
         const blockedByQuota = readyAll.filter((t) => !this.hasRoleBudget(t.owner));
         if (readyAll.length && blockedByQuota.length === readyAll.length) {
           this.roundCtx.budgetExhausted = true;
-          const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+          const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 4);
           const roles = [...new Set(blockedByQuota.map((t) => t.owner))].join('、');
           const msg = `本轮调用配额已用尽（${roles} 达单角色上限 ${maxRole} 次），`
             + `${blockedByQuota.length} 个任务顺延下一轮`;
@@ -1430,7 +1431,7 @@ export class Orchestrator extends EventEmitter {
   hasRoleBudget(roleId) {
     const ctx = this.roundCtx;
     const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
-    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 4);
     return (ctx.roleCallsByRole[roleId] || 0) < maxRole && ctx.llmCalls < maxRound;
   }
 
@@ -1438,7 +1439,7 @@ export class Orchestrator extends EventEmitter {
   consumeRoleBudget(round, roleId) {
     const ctx = this.roundCtx;
     const maxRound = Math.max(1, Number(this.config.maxRoleCallsPerRound) || 14);
-    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 3);
+    const maxRole = Math.max(1, Number(this.config.maxCallsPerRolePerRound) || 4);
     const roleCount = ctx.roleCallsByRole[roleId] || 0;
     if (ctx.llmCalls >= maxRound || roleCount >= maxRole) {
       if (!ctx.budgetExhausted) {
