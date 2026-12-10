@@ -749,7 +749,11 @@ export class Orchestrator extends EventEmitter {
         );
         selected = grounded;
       } else if (!grounded.length && ungrounded.length) {
-        this.roundCtx.caveats.push('本轮计划任务均未引用侦察候选，已放行但标记为未落地');
+        // 已被制作人明确裁决（不做/顺延）的候选不再重复提示「未落地」，避免与裁决 caveat 自相矛盾。
+        const unruled = [...validRecon].filter((id) => !this.reconRuled.has(id));
+        if (unruled.length) {
+          this.roundCtx.caveats.push(`本轮计划任务均未引用侦察候选，已放行但标记为未落地（未裁决候选 ${unruled.length} 条）`);
+        }
       }
     }
 
@@ -851,9 +855,12 @@ export class Orchestrator extends EventEmitter {
     if (closeoutRound) {
       this.roundCtx.caveats.push('收口复核轮：计划为空且制作人已声明收口，跳过角色模板补齐');
     } else {
+      // 本轮已有真实任务时最多补 1 个角色任务，避免把 2 个任务的实施轮撑成 5 个模板任务。
+      const backfillLimit = raw.length > 0 ? 1 : this.pack.essentialRoles.length;
       // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
       // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
       for (const roleId of this.pack.essentialRoles) {
+        if (filled.length >= backfillLimit) break;
         if (covered.has(roleId)) continue;
         // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
         if (this.roundCtx.planNegatedRoles && this.roundCtx.planNegatedRoles.has(roleId)) continue;
@@ -893,6 +900,28 @@ export class Orchestrator extends EventEmitter {
       tasks.push({ ...rest, id: `T${round}-${seq}`, deps: [] });
     }
     const dagResult = linkDependencies(tasks, this.roundCtx.caveats);
+
+    // C：结构化依赖兜底。制作人常把「须在 T14-3 落地后执行」写在 detail 里、deps 却留空，
+    // 导致下游任务在同轮抢跑（qa 早于 server 执行，必然拿不到前置提交）。这里按任务标题的
+    // 自编号（[T14-3]）匹配 detail 中的依赖语句，补上依赖边，避免白跑一整轮。
+    const tagToId = new Map();
+    for (const task of tasks) {
+      const tag = /^\s*\[([^\]\s]{2,24})\]/.exec(task.title || '');
+      if (tag) tagToId.set(tag[1], task.id);
+    }
+    for (const task of tasks) {
+      if ((task.deps || []).length) continue;
+      const text = `${task.title || ''}\n${task.detail || ''}\n${task.acceptance || ''}`;
+      for (const [tag, id] of tagToId) {
+        if (id === task.id || task.deps.includes(id)) continue;
+        const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const refRe = new RegExp(`(?:须在|依赖|待|等待)\\s*\\[?${escaped}\\]?[^。；\\n]{0,14}(?:后|之后|落地后|完成后)`);
+        if (refRe.test(text)) {
+          task.deps.push(id);
+          this.roundCtx.caveats.push(`任务「${task.title}」的依赖由 detail 文本补全：${tag} → ${id}`);
+        }
+      }
+    }
 
     // B：接入/验证类任务必须有上游依赖，否则下游拿不到可核对的交付摘要。
     const DEP_KEYWORDS = /接入|联调|验证|回归|冒烟|收口|复核|验收/;
