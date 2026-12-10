@@ -484,6 +484,7 @@ export class Orchestrator extends EventEmitter {
         status: item.status || 'todo',
         roundCreated: Number(item.roundCreated) || 0,
         roundClosed: Number(item.roundClosed) || 0,
+        backfilled: Boolean(item.backfilled),
         notes: Array.isArray(item.notes) ? item.notes.slice() : [],
         artifacts: Array.isArray(item.artifacts) ? item.artifacts.slice() : [],
         reworkCount: Number(item.reworkCount) || 0,
@@ -876,6 +877,9 @@ export class Orchestrator extends EventEmitter {
           detail: `围绕本轮目标「${goal}」产出${deliverable}。`,
           acceptance: `交付物覆盖「${deliverable}」，并附文件+行号或命令输出作为证据。`,
           priority: 'P2',
+          // 补齐任务只是兜底，不参与评审与收口判定：否则「无实施面的轮次」里
+          // 模板任务永远无法满足验收，会把一次正常收口拖成 stopped_by_producer。
+          backfilled: true,
           depsRaw: [],
           reconRefs: [],
         });
@@ -925,9 +929,12 @@ export class Orchestrator extends EventEmitter {
     }
 
     // B：接入/验证类任务必须有上游依赖，否则下游拿不到可核对的交付摘要。
-    const DEP_KEYWORDS = /接入|联调|验证|回归|冒烟|收口|复核|验收/;
+    // 复审/复核/审计/评估类任务的对象通常是历史交付，deps 只能引用本轮任务，
+    // 强制声明无解，故豁免这条检查。
+    const DEP_KEYWORDS = /接入|联调|验证|回归|冒烟|收口|验收/;
     const noDep = tasks.filter(
-      (t) => !(t.deps || []).length && t.priority !== 'P2' && DEP_KEYWORDS.test(t.title),
+      (t) => !(t.deps || []).length && t.priority !== 'P2' && DEP_KEYWORDS.test(t.title)
+        && !/复审|复核|审计|评估/.test(t.title),
     );
     if (noDep.length) {
       this.roundCtx.caveats.push(
@@ -1928,7 +1935,7 @@ export class Orchestrator extends EventEmitter {
     // 保持原状态顺延下一轮，也不生成返工消息（否则会白占下一轮预算）。
     const executed = new Set(this.roundCtx.attempted);
     const candidates = [...this.tasks.values()].filter((t) => (
-      t.roundCreated <= round && t.status !== 'blocked'
+      t.roundCreated <= round && t.status !== 'blocked' && !t.backfilled
       && (t.roundClosed === round || (executed.has(t.id) && isOpen(t)))
     ));
     if (candidates.length === 0) return { summary: '本轮无任务执行，跳过评审', verdicts: [], fallback: false };
@@ -2125,7 +2132,7 @@ export class Orchestrator extends EventEmitter {
   async runDecide(round, review) {
     const decider = this.pack.roles[this.pack.decider];
     const allTasks = [...this.tasks.values()].filter((t) => t.roundCreated <= round);
-    const openTasks = allTasks.filter(isOpen);
+    const openTasks = allTasks.filter((t) => isOpen(t) && !t.backfilled);
     const system = prompts.systemPrompt(decider, this.pack.charter(decider.id), this.pack.roleIds);
     const user = prompts.decideUserPrompt({
       round,
@@ -2237,7 +2244,12 @@ export class Orchestrator extends EventEmitter {
   // ── 收敛判断与落盘 ────────────────────────────────────────────────────
 
   evaluateStop(round, decision) {
-    const openTasks = [...this.tasks.values()].filter(isOpen);
+    // 补齐的模板任务不参与收口判定：它们没有真实实施面，partial 不代表交付失败。
+    const ignored = [...this.tasks.values()].filter((t) => t.backfilled && isOpen(t));
+    if (ignored.length) {
+      this.roundCtx.caveats.push(`补齐的模板任务未参与验收，不计入未闭合：${ignored.map((t) => t.id).join('、')}`);
+    }
+    const openTasks = [...this.tasks.values()].filter((t) => isOpen(t) && !t.backfilled);
     if (!decision.continue) {
       if (openTasks.length) {
         this.status = 'stopped_by_producer';
@@ -2635,6 +2647,8 @@ export function taskToDict(task) {
     requester: task.requester || '',
     notes: task.notes.slice(),
     artifacts: task.artifacts.slice(),
+    // 补齐标记需要落盘：续跑恢复任务时仍要知道它不参与评审/收口。
+    backfilled: Boolean(task.backfilled),
   };
 }
 
