@@ -656,18 +656,9 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** 计划归一化：负责人校验、候选落地、预算裁剪、ID 分配与依赖解析。 */
-  /** 解析计划 notes 里「不派某角色」的声明，拦截与之矛盾的无前置任务。 */
-  dropContradictoryTasks(items, notes) {
-    const text = String(notes || '');
-    if (!text) return items;
-    const negated = new Set();
-    for (const roleId of this.pack.roleIds) {
-      const name = this.pack.roles[roleId]?.name || '';
-      for (const seg of text.split(/[。；;\n]/)) {
-        if (!seg.includes(roleId) && !(name && seg.includes(name))) continue;
-        if (/(不派|不派发|未派|无任务|无交付|不涉及|待下一轮|无需派)/.test(seg)) negated.add(roleId);
-      }
-    }
+  /** 解析计划 notes/decisions 里「本轮不做某角色」的声明，拦截与之矛盾的无前置任务。 */
+  dropContradictoryTasks(items, notes, decisions) {
+    const negated = this.negatedRoles(notes, decisions);
     this.roundCtx.planNegatedRoles = negated;
     if (!negated.size) return items;
     return items.filter((item) => {
@@ -675,10 +666,53 @@ export class Orchestrator extends EventEmitter {
       // 有依赖或高优先级的任务保留（可能是真需要该角色介入），只拦无前置的 P2 凑数任务。
       if ((item.depsRaw || []).length || String(item.priority).toUpperCase() !== 'P2') return true;
       this.roundCtx.caveats.push(
-        `计划自相矛盾：notes 声明本轮不派 ${item.owner}，却派了「${item.title}」，已拦截`,
+        `计划自相矛盾：声明本轮不做 ${item.owner}，却派了「${item.title}」，已拦截`,
       );
       return false;
     });
+  }
+
+  /**
+   * 「本轮不做」的角色集合：notes 显式声明 + decisions 里对角色/维度标注「不做」。
+   * 维度盘点与路线图通常按维度名表述（如「音频表现＝不做」「运营与商业化＝不做」），
+   * 因此除角色 ID/名称外，还把维度关键词映射到对应负责人，供补齐与轮转共同豁免。
+   */
+  negatedRoles(notes, decisions) {
+    const negated = new Set();
+    const decisionText = Array.isArray(decisions)
+      ? decisions
+        .map((d) => (typeof d === 'string' ? d : `${d?.key || ''} ${d?.value || ''}`))
+        .join('\n')
+      : '';
+    const text = `${String(notes || '')}\n${decisionText}`;
+    if (!text.trim()) return negated;
+    // 「不做」类声明；「不动/已饱和/本轮主题」不算，避免把稳定维度误判成豁免。
+    const NOT_WORK = /(不派|不派发|未派|无任务|无交付|不涉及|待下一轮|无需派|不做|不投入|无诉求)/;
+    const segments = text.split(/[。；;\n]/);
+    for (const roleId of this.pack.roleIds) {
+      const name = this.pack.roles[roleId]?.name || '';
+      for (const seg of segments) {
+        if (!seg.includes(roleId) && !(name && seg.includes(name))) continue;
+        if (NOT_WORK.test(seg)) negated.add(roleId);
+      }
+    }
+    // 维度名 → 负责人：只映射有明确归属的维度，性能/可维护性等没有单一负责人的不映射。
+    const dimensionRoles = [
+      [/音频|音效|音乐/, 'audio'],
+      [/运营|商业化|埋点|付费/, 'ops'],
+      [/UI|界面|交互体验/, 'ui_engineer'],
+      [/数值平衡|成长曲线|经济模型/, 'designer'],
+      [/玩法深度/, 'designer'],
+      [/内容广度|剧情|关卡|文案/, 'content'],
+      [/可测性|测试门禁|回归门禁/, 'qa'],
+    ];
+    for (const seg of segments) {
+      if (!NOT_WORK.test(seg)) continue;
+      for (const [pattern, roleId] of dimensionRoles) {
+        if (pattern.test(seg)) negated.add(roleId);
+      }
+    }
+    return negated;
   }
 
   /** 已闭合任务简报：喂给制作人，避免把已完成的事重新派一遍。 */
@@ -818,8 +852,8 @@ export class Orchestrator extends EventEmitter {
       this.roundCtx.caveats.push(`本轮拦截 ${skippedClosed} 个已完成任务的重复派发，避免空转交接`);
     }
 
-    // 计划自洽：notes 声明「本轮不派某角色」时，不要再给它派无前置的凑数任务。
-    selected = this.dropContradictoryTasks(selected, obj && obj.notes);
+    // 计划自洽：notes/decisions 声明「本轮不做某角色」时，不要再给它派无前置的凑数任务。
+    selected = this.dropContradictoryTasks(selected, obj && obj.notes, obj && obj.decisions);
 
     // B：单角色调用配额。角色每轮最多 maxCallsPerRolePerRound 次调用，
     // 超过配额的任务在计划阶段就顺延，而不是执行到一半耗尽预算、其他角色零执行。
@@ -896,9 +930,10 @@ export class Orchestrator extends EventEmitter {
       }
       // 角色轮转：audio/ops/ui/artist 等非核心角色长期不被派任务，「多方面」会永远是四个核心角色。
       // 距上次派任务超过 roleRotationRounds 轮（或从未派过且已过首轮）时，额外补 1 个模板任务。
+      // 复审/收口轮不轮转：这类轮次只做最小复核，补模板任务会把收口轮撑成实施轮。
       const rotationRounds = Math.max(2, Number(this.config.roleRotationRounds) || 3);
       const rotationLimit = backfillLimit + 1;
-      for (const roleId of this.pack.executionOrder) {
+      for (const roleId of (wideRound ? this.pack.executionOrder : [])) {
         if (filled.length >= rotationLimit) break;
         if (this.pack.essentialRoles.includes(roleId) || covered.has(roleId)) continue;
         if (roleId === this.pack.planner || roleId === this.pack.decider) continue;
@@ -1137,6 +1172,8 @@ export class Orchestrator extends EventEmitter {
         roundClosed: 0,
         notes: [],
         artifacts: [],
+        // 补齐标记必须带过来：否则模板任务会被当成真实交付参与评审与收口判定。
+        backfilled: Boolean(item.backfilled),
         // 派单人（回执对象）：计划任务默认由制作人发起，care-over/补齐也走这条。
         requester: item.requester || this.pack.planner,
       };
