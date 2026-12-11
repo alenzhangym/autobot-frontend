@@ -903,17 +903,20 @@ export class Orchestrator extends EventEmitter {
 
     // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
     // 已有未闭合任务的角色视为已覆盖，不再补一条重复任务。
-    // 例外：收口复核轮（计划为空且明确「无新增实施任务/收口」）不补齐——
-    // 否则每次收口都会多出 4 份 run/ 模板文档，既不入 git 也没有实际收益。
+    // 例外：收口/复核轮（目标或计划明确「收口/收尾/无新增实施任务」）不补齐——
+    // 否则每次收口都会多出几份 run/ 模板文档，既不入 git 也没有实际收益。
+    // 收口/复核轮判定：本轮目标本身是收口段（如「T20 收口段…可收口」），
+    // 或计划为空且制作人声明收口——两种情况都只保留真实任务，不补模板任务。
     const planText = `${goal}\n${Array.isArray(obj.decisions) ? obj.decisions.join('\n') : ''}`;
-    const closeoutRound = raw.length === 0 && /收口|收尾|无新增实施任务|无需实施|仅复核/.test(planText);
+    const closeoutRound = /收口|收尾|无新增实施任务|无需实施|仅复核/.test(goal)
+      || (raw.length === 0 && /收口|收尾|无新增实施任务|无需实施|仅复核/.test(planText));
     const covered = new Set(selected.map((t) => t.owner));
     for (const task of this.tasks.values()) {
       if (isOpen(task)) covered.add(task.owner);
     }
     const filled = [];
     if (closeoutRound) {
-      this.roundCtx.caveats.push('收口复核轮：计划为空且制作人已声明收口，跳过角色模板补齐');
+      this.roundCtx.caveats.push('收口/复核轮：制作人已声明收口，跳过角色模板补齐与轮转');
     } else {
       // 本轮已有真实任务时最多补 2 个角色任务；空计划（非收口轮）补满核心角色，
       // 既避免把 2 个任务的实施轮撑成 5 个模板任务，也不至于让空白计划只补 1 个。
