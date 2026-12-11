@@ -688,13 +688,35 @@ export class Orchestrator extends EventEmitter {
     if (!text.trim()) return negated;
     // 「不做」类声明；「不动/已饱和/本轮主题」不算，避免把稳定维度误判成豁免。
     const NOT_WORK = /(不派|不派发|未派|无任务|无交付|不涉及|待下一轮|无需派|不做|不投入|无诉求)/;
-    const segments = text.split(/[。；;\n]/);
+    // 只从「被否定的主语」里取角色：`性能＝不做（…归 artist 规范…）` 里的 artist 是宾语引用，
+    // 不能据此把美术判成本轮不做。三种写法：`主语＝不做…`、`不做：主语列表`、无分隔的整句声明。
+    const subjects = [];
+    for (const seg of text.split(/[。；;\n]/)) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      const leading = trimmed.match(/(?:不做|不派|不派发|无需派)[：:]\s*(.+)$/);
+      if (leading) {
+        subjects.push(leading[1]);
+        continue;
+      }
+      const split = trimmed.match(/^([^＝=:：]+)[＝=:：]([\s\S]*)$/);
+      if (split) {
+        // 否定词可能在主语侧（「X 本轮无任务＝原因」）也可能在谓语侧（「X＝不做」）。
+        if (NOT_WORK.test(trimmed)) subjects.push(split[1]);
+        continue;
+      }
+      if (NOT_WORK.test(trimmed)) subjects.push(trimmed);
+    }
+    if (!subjects.length) return negated;
+    // 去掉括号里的补充说明，避免「不做：运营活动（artist 提供素材）」把括号内的角色也算成不做。
+    const subjectText = subjects
+      .map((s) => s.replace(/[(（][^()（）]*[)）]/g, ''))
+      .join('\n');
     for (const roleId of this.pack.roleIds) {
       const name = this.pack.roles[roleId]?.name || '';
-      for (const seg of segments) {
-        if (!seg.includes(roleId) && !(name && seg.includes(name))) continue;
-        if (NOT_WORK.test(seg)) negated.add(roleId);
-      }
+      // 英文角色 ID 按词边界匹配，避免 id 出现在别的单词/路径里造成误伤。
+      const idHit = new RegExp(`(^|[^A-Za-z0-9_])${roleId}([^A-Za-z0-9_]|$)`).test(subjectText);
+      if (idHit || (name && subjectText.includes(name))) negated.add(roleId);
     }
     // 维度名 → 负责人：只映射有明确归属的维度，性能/可维护性等没有单一负责人的不映射。
     const dimensionRoles = [
@@ -706,11 +728,8 @@ export class Orchestrator extends EventEmitter {
       [/内容广度|剧情|关卡|文案/, 'content'],
       [/可测性|测试门禁|回归门禁/, 'qa'],
     ];
-    for (const seg of segments) {
-      if (!NOT_WORK.test(seg)) continue;
-      for (const [pattern, roleId] of dimensionRoles) {
-        if (pattern.test(seg)) negated.add(roleId);
-      }
+    for (const [pattern, roleId] of dimensionRoles) {
+      if (pattern.test(subjectText)) negated.add(roleId);
     }
     return negated;
   }
@@ -777,15 +796,18 @@ export class Orchestrator extends EventEmitter {
       );
     }
 
-    // P0-1：有候选清单时，任务必须落地到候选；全部未落地时放行但留痕。
+    // P0-1：有候选清单时，未落地到候选的「P2 凑数任务」丢弃；P0/P1 是核心交付，
+    // 即使制作人没勾候选也保留——否则规格/设计这类主任务会被候选过滤误杀。
     if (validRecon.size) {
       const grounded = selected.filter((t) => t.reconRefs.length > 0);
       const ungrounded = selected.filter((t) => t.reconRefs.length === 0);
-      if (grounded.length && ungrounded.length) {
+      const droppable = ungrounded.filter((t) => String(t.priority).toUpperCase() === 'P2');
+      const kept = ungrounded.filter((t) => String(t.priority).toUpperCase() !== 'P2');
+      if (grounded.length && droppable.length) {
         this.roundCtx.caveats.push(
-          `以下任务未引用侦察候选，已丢弃：${ungrounded.map((t) => t.title).join('、')}`,
+          `以下任务未引用侦察候选且为 P2，已丢弃：${droppable.map((t) => t.title).join('、')}`,
         );
-        selected = grounded;
+        selected = grounded.concat(kept);
       } else if (!grounded.length && ungrounded.length) {
         // 已被制作人明确裁决（不做/顺延）的候选不再重复提示「未落地」，避免与裁决 caveat 自相矛盾。
         const unruled = [...validRecon].filter((id) => !this.reconRuled.has(id));
@@ -1709,6 +1731,8 @@ export class Orchestrator extends EventEmitter {
       if (!check.ok) {
         this.roundCtx.caveats.push(`${task.id} 结果自检未通过：${check.problems.join('；')}`);
       }
+      // 补齐任务是否真的产出了源码改动：与 artifacts 一起决定它要不要入评审。
+      task.changed = (result.changes || []).length > 0;
       // 产物提交约定：先把声明的源码文件提交，再把提交证据写进结果，供下游与评审复核。
       const gitOutcome = await this.commitTaskArtifacts(round, roleId, task, result);
       if (gitOutcome) {
@@ -2010,10 +2034,14 @@ export class Orchestrator extends EventEmitter {
     // E：只评审本轮真正执行过的任务。没获得执行机会的任务不算「验收失败」，
     // 保持原状态顺延下一轮，也不生成返工消息（否则会白占下一轮预算）。
     const executed = new Set(this.roundCtx.attempted);
-    const candidates = [...this.tasks.values()].filter((t) => (
-      t.roundCreated <= round && t.status !== 'blocked' && !t.backfilled
-      && (t.roundClosed === round || (executed.has(t.id) && isOpen(t)))
-    ));
+    const candidates = [...this.tasks.values()].filter((t) => {
+      if (t.roundCreated > round || t.status === 'blocked') return false;
+      if (!(t.roundClosed === round || (executed.has(t.id) && isOpen(t)))) return false;
+      // 补齐的模板任务默认免评审；但它若真的产出了交付物或源码改动，必须送审——
+      // 否则核心规格可能只有制作人自证。送审不影响收口：补齐任务仍不计入未闭合。
+      if (t.backfilled && !(t.artifacts || []).length && !t.changed) return false;
+      return true;
+    });
     if (candidates.length === 0) return { summary: '本轮无任务执行，跳过评审', verdicts: [], fallback: false };
 
     const artifacts = {};
