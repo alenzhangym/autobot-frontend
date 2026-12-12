@@ -945,8 +945,10 @@ export class Orchestrator extends EventEmitter {
       const minOwners = wideRound ? Math.max(1, Number(this.config.minTaskOwners) || 3) : 1;
       const ownerCount = () => new Set(selected.map((t) => t.owner)).size;
       // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
-      // 补齐总量同样受 maxTasks 限制，避免 10 个角色把每轮任务数撑爆预算。
-      for (const roleId of this.pack.essentialRoles) {
+      // 宽度已达标（真实任务已覆盖 minOwners 个角色）时不再补核心角色模板任务，
+      // 避免实施波被塞进几份与主题无关的通用文档；补齐同样受 maxTasks 与角色配额限制。
+      const needCoverage = ownerCount() < minOwners;
+      for (const roleId of (needCoverage ? this.pack.essentialRoles : [])) {
         if (filled.length >= backfillLimit && ownerCount() >= minOwners) break;
         if (covered.has(roleId)) continue;
         // notes 已声明本轮不派该角色时不要强行补齐，否则会和计划说明直接矛盾。
@@ -976,7 +978,8 @@ export class Orchestrator extends EventEmitter {
       // 距上次派任务超过 roleRotationRounds 轮（或从未派过且已过首轮）时，额外补 1 个模板任务。
       // 复审/收口轮不轮转：这类轮次只做最小复核，补模板任务会把收口轮撑成实施轮。
       const rotationRounds = Math.max(2, Number(this.config.roleRotationRounds) || 3);
-      const rotationLimit = backfillLimit + 1;
+      // 轮转每轮最多补 1 个：未做核心补齐时也不能把 3 个非核心角色一次性塞进来。
+      const rotationLimit = filled.length + 1;
       for (const roleId of (wideRound ? this.pack.executionOrder : [])) {
         if (filled.length >= rotationLimit) break;
         if (this.pack.essentialRoles.includes(roleId) || covered.has(roleId)) continue;
