@@ -8,6 +8,7 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
     {"title": "任务标题", "owner": "角色ID", "detail": "任务说明", "acceptance": "可验证的验收标准", "priority": "P0|P1|P2", "deps": [1], "candidates": ["R1"], "reuse_task_id": "可选：复用 backlog 中某个未闭合任务的 ID"}
   ],
   "decisions": [{"key": "决策名", "value": "决策内容"}],
+  "answers": [{"question_id": "msg_xxx", "answer": "对该提问的结论"}],
   "notes": "补充说明，可为空"
 }
 要求：
@@ -31,6 +32,8 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 - 「不做」只对当前轮有效：不得因为上一轮结论或维度路线图写过就自动沿用；每轮都要结合用户诉求与该角色的交付/提问重新裁决，并在 decisions 里写清本轮裁决（派任务，或继续不做＋触发条件）。
 - 用户诉求直接涉及某领域（音频/运营/内容/UI 等）时，必须给对应角色派真实任务，不得以历史「不做」拒绝。
 - 角色状态里「已连续 3 轮以上未派任务」的角色，本轮必须给出二值结论：派任务，或写明继续不做的触发条件（新的证据/事件）；禁止只重复一句「不做」而不说明何时恢复。
+- 「待你回复的提问」必须逐条在 answers 里给出结论（question_id 用清单中的 ID），不要只为答复提问而占用一轮；
+  答复里若要求某个角色继续动手，必须同时在 tasks 里派对应任务。
 - 只有在「初始目标已达成且所有优化维度都已评估为无需处理」时，tasks 才返回空数组。`;
 
 /**
@@ -161,6 +164,7 @@ ${roster}
 export function planUserPrompt({
   round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history,
   objective, recon, dimensions = OPTIMIZATION_DIMENSIONS, closedTasks = [], roleStatus = '',
+  producerInbox = '',
 }) {
   const openText = (openTasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
@@ -188,6 +192,9 @@ ${history || '（这是第一轮）'}
 
 # 角色状态与反馈（派谁做、长期未派的角色是否恢复，由你结合用户诉求判断）
 ${roleStatus || '（无）'}
+
+# 待你回复的提问（并入本轮计划一并处理，不要另起问答轮）
+${producerInbox || '（无）'}
 
 # 未闭合任务
 ${openText}

@@ -578,6 +578,7 @@ export class Orchestrator extends EventEmitter {
         recon: reconBrief,
         closedTasks: this.closedTaskBrief(),
         roleStatus: this.roleStatusBrief(round),
+        producerInbox: this.producerInboxBrief(),
       });
       const result = await this.callLlm(round, 'plan', producer.id, system, user, {
         phase: 'plan',
@@ -601,6 +602,8 @@ export class Orchestrator extends EventEmitter {
     }
 
     this.planSource = source;
+    const answered = this.applyPlanAnswers(obj, round);
+    if (answered) this.log(`[${round}] 制作人已在计划阶段答复 ${answered} 条提问`);
     return this.normalizePlan(round, obj, openTasks, source);
   }
 
@@ -767,6 +770,46 @@ export class Orchestrator extends EventEmitter {
       return `- ${role.name}（${roleId}）：真实任务 ${own.length}（完成 ${delivered}），`
         + `最近派活 ${lastRound ? `R${lastRound}` : '无'}${flags.length ? `，${flags.join('，')}` : ''}`;
     }).join('\n');
+  }
+
+  /**
+   * 制作人收件箱简报：待他答复的提问。并入计划阶段，避免为「只处理收件箱」单独跑一次调用。
+   */
+  producerInboxBrief(limit = 5) {
+    return this.bus.pendingQuestions(this.pack.planner)
+      .slice(0, limit)
+      .map((q) => `- ${q.id}｜来自 ${q.sender}：${q.subject}｜`
+        + `${String(q.body || '').replace(/\s+/g, ' ').slice(0, 240)}`)
+      .join('\n');
+  }
+
+  /** 计划阶段答复提问：answers → answer 消息，让提问方不再悬空等待。 */
+  applyPlanAnswers(plan, round) {
+    const list = Array.isArray(plan && plan.answers) ? plan.answers : [];
+    let sent = 0;
+    for (const item of list) {
+      const qid = String((item && (item.question_id || item.id)) || '').trim();
+      const question = qid ? this.bus.questions.get(qid) : null;
+      if (!question || this.bus.isAnswered(qid)) continue;
+      const body = String(item.answer || '').trim();
+      if (!body) continue;
+      // 答复要回给提问方（以及原收件人），否则 bus 会因「收件人只剩自己」直接拒收。
+      const recipients = [...new Set([question.sender, ...(question.recipients || [])])]
+        .filter((role) => this.pack.roles[role]);
+      const msg = this.bus.send({
+        round,
+        sender: this.pack.planner,
+        recipients,
+        type: 'answer',
+        subject: `答复：${question.subject}`,
+        body: body.slice(0, 1200),
+        thread: qid,
+        refs: [qid],
+        payload: { answer: body.slice(0, 1200) },
+      });
+      if (msg) sent += 1;
+    }
+    return sent;
   }
 
   normalizePlan(round, obj, openTasks, source) {
@@ -1356,10 +1399,20 @@ export class Orchestrator extends EventEmitter {
           break;
         }
         const question = this.bus.pendingQuestions().find((q) => !handledQuestions.has(q.id));
+        // 制作人不再为「只处理收件箱」单独跑一次调用：这些提问并进下一轮计划阶段一并答复。
         const roleId = question
-          ? (question.recipients || []).find((r) => this.pack.roles[r] && this.hasRoleBudget(r))
+          ? (question.recipients || []).find((r) => r !== this.pack.planner
+            && this.pack.roles[r] && this.hasRoleBudget(r))
           : '';
-        if (!question || !roleId) break;
+        if (!question || !roleId) {
+          const toPlanner = this.bus.pendingQuestions(this.pack.planner).length;
+          if (toPlanner) {
+            this.roundCtx.caveats.push(
+              `制作人待回复提问 ${toPlanner} 条，已并入下一轮计划阶段处理（不再单独调用）`,
+            );
+          }
+          break;
+        }
         handledQuestions.add(question.id);
         const inbox = this.bus.collect(roleId);
         for (const message of inbox) {
