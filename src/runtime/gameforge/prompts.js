@@ -64,6 +64,9 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
   ],
   "task_status": "done|partial|blocked|failed",
   "task_note": "状态说明",
+  "acceptance_check": [
+    {"criterion": "验收标准要点", "met": true, "evidence": "支持该项的证据（文件+行号 / 命令输出 / 交付物名）"}
+  ],
   "changes": [
     {"path": "改动或新增的项目内相对路径", "kind": "create|modify|delete", "lines": "12-30"}
   ],
@@ -77,6 +80,8 @@ export const ROLE_CONTRACT = `# 输出契约（执行阶段）
 - artifacts 必须是可直接落盘的文本（Markdown / JSON / diff 文本）。
 - 允许直接修改项目源码：改动要最小可验证，并在 evidence 里给出改动后的文件+行号，或构建/测试/运行命令的真实输出。
 - 声称 task_status=done 时必须至少给出一条可核对证据；没有证据只能给 partial。
+- 结束前必须自检：把任务验收标准逐条列进 acceptance_check，每项写明 met 与对应证据；报 done 时
+  每项都必须 met=true 且 evidence 非空，任何一项未满足或缺证据就只能报 partial，并在 task_note 写明缺口。
 - file 证据的路径必须真实存在于项目内，行号必须能核对；不得编造路径、命令或输出。
 - artifact 证据必须是本次 artifacts 中真实产出的文件。
 - changes 是你声明要提交的源码文件集合：系统会按这个列表执行 git add（不改动其它文件），所以要写全、不要写无关文件。
@@ -415,6 +420,16 @@ export function normalizeRoleOutput(obj) {
     evidence: normalizeEvidence(obj.evidence),
     task_status: status,
     task_note: String(obj.task_note || '').trim(),
+    // 交付自检清单：报 done 时逐条对照验收标准的结论，系统会据此降级/要求补齐。
+    acceptance_check: (Array.isArray(obj.acceptance_check) ? obj.acceptance_check : [])
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => ({
+        criterion: String(item.criterion || '').trim(),
+        met: item.met === true || item.met === 'true',
+        evidence: String(item.evidence || '').trim(),
+      }))
+      .filter((item) => item.criterion)
+      .slice(0, 12),
     changes,
     openQuestions: Array.isArray(obj.openQuestions) ? obj.openQuestions.map(String).slice(0, 8) : [],
     risks: Array.isArray(obj.risks) ? obj.risks.map(String).slice(0, 8) : [],

@@ -1700,6 +1700,40 @@ export class Orchestrator extends EventEmitter {
       }
     }
 
+    // 交付自检：报 done 的任务必须逐条对照验收标准；有缺口先尝试一次补齐，
+    // 补不上就降级 partial——把问题拦在评审之前，而不是靠下一轮返工。
+    const initialGaps = this.acceptanceGaps(output, task);
+    if (initialGaps.length && task) {
+      let fixed = false;
+      if (this.consumeRoleBudget(round, roleId)) {
+        const repair = await this.callLlm(
+          round, 'role', `${roleId}-selfcheck`, system,
+          `${user}\n\n# 交付自检补齐\n上一轮输出存在以下缺口：\n${initialGaps.map((g) => `- ${g}`).join('\n')}\n`
+            + '请按任务验收标准补齐证据后重新输出完整契约 JSON；已产出的 artifacts 不必重发（artifacts 保持空数组），'
+            + '只需更新 acceptance_check / evidence / task_status / task_note。',
+          { ...meta, selfCheck: 1 }, role,
+        );
+        if (repair.ok) {
+          const repairObj = prompts.parseJsonLoose(repair.text, ROLE_KEYS);
+          if (prompts.hasContractField(repairObj, ROLE_KEYS)) {
+            const repaired = prompts.normalizeRoleOutput(repairObj);
+            output = {
+              ...repaired,
+              // 首次调用已产出的交付物保留，避免补齐轮重复写盘。
+              artifacts: output.artifacts,
+              evidence: repaired.evidence.length ? repaired.evidence : output.evidence,
+              acceptance_check: repaired.acceptance_check.length
+                ? repaired.acceptance_check : output.acceptance_check,
+            };
+            fixed = this.acceptanceGaps(output, task).length === 0;
+          }
+        }
+      }
+      this.roundCtx.caveats.push(fixed
+        ? `${task.id} 交付自检缺口已补齐：${initialGaps.join('；')}`
+        : `${task.id} 交付自检未通过，按缺口降级：${initialGaps.join('；')}`);
+    }
+
     let produced = 0;
     for (const artifact of output.artifacts) {
       const rel = this.store.writeArtifact(round, roleId, artifact.name, artifact.content, this.config.maxArtifactChars);
@@ -1729,6 +1763,12 @@ export class Orchestrator extends EventEmitter {
       if (task.status === 'done' && produced === 0 && evidence.length === 0) {
         task.status = 'partial';
         appendNote(task, '模型声称完成但没有交付物，按未完成处理');
+      }
+      // 自检补齐后仍报 done 但缺口还在：按缺口降级，避免把未覆盖的验收项带进评审。
+      const remainingGaps = this.acceptanceGaps(output, task);
+      if (task.status === 'done' && remainingGaps.length) {
+        task.status = 'partial';
+        appendNote(task, `交付自检未通过：${remainingGaps.join('；')}`);
       }
       if (task.status === 'done') task.roundClosed = round;
       this.emitEvent({ type: 'task.updated', round, task: taskToDict(task) });
@@ -1980,6 +2020,26 @@ export class Orchestrator extends EventEmitter {
       }
     }
     return valid;
+  }
+
+  /**
+   * 交付自检：报 done 的任务必须逐条对照验收标准，返回缺口说明（空数组＝通过）。
+   * 只做本地判定，不额外调用模型；缺口会触发一次补齐调用，补不上就降级 partial。
+   */
+  acceptanceGaps(output, task) {
+    if (!task || output.task_status !== 'done') return [];
+    const gaps = [];
+    const checks = (output.acceptance_check || []).filter((item) => item && item.criterion);
+    if (!checks.length) {
+      gaps.push('未逐条对照验收标准（acceptance_check 为空）');
+    } else {
+      for (const item of checks) {
+        if (item.met !== true) gaps.push(`验收项未满足：${item.criterion}`);
+        else if (!item.evidence) gaps.push(`验收项缺少证据：${item.criterion}`);
+      }
+    }
+    if (!(output.evidence || []).length) gaps.push('缺少可核对证据');
+    return gaps;
   }
 
   pickTask(round, roleId) {
