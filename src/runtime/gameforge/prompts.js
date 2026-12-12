@@ -28,6 +28,9 @@ export const PLAN_CONTRACT = `# 输出契约（计划阶段）
 - 计划前先做「维度盘点」：逐项标注 玩法深度/内容广度/数值平衡/UI 体验/音频表现/性能/运营 的现状（有缺口/已饱和），在 decisions 里以 key="维度盘点" 落一条；本轮至少推进 1-2 个维度，且不得连续两轮只做同一维度。
 - 维度路线图：在 decisions 里以 key="维度路线图" 记录各维度的「已做/待办/不做」状态，供后续轮次与续跑参考；收口时也必须保留，不得清空。
 - 任务宽度：项目未收口时，本轮任务应覆盖至少 3 个不同角色（团队规模允许时）；只有单一主题复审/修复确实不需要多人时才少于 3 个。
+- 「不做」只对当前轮有效：不得因为上一轮结论或维度路线图写过就自动沿用；每轮都要结合用户诉求与该角色的交付/提问重新裁决，并在 decisions 里写清本轮裁决（派任务，或继续不做＋触发条件）。
+- 用户诉求直接涉及某领域（音频/运营/内容/UI 等）时，必须给对应角色派真实任务，不得以历史「不做」拒绝。
+- 角色状态里「已连续 3 轮以上未派任务」的角色，本轮必须给出二值结论：派任务，或写明继续不做的触发条件（新的证据/事件）；禁止只重复一句「不做」而不说明何时恢复。
 - 只有在「初始目标已达成且所有优化维度都已评估为无需处理」时，tasks 才返回空数组。`;
 
 /**
@@ -157,7 +160,7 @@ ${roster}
 
 export function planUserPrompt({
   round, maxRounds, projectBrief, blackboard, openTasks, executionRoles, history,
-  objective, recon, dimensions = OPTIMIZATION_DIMENSIONS, closedTasks = [],
+  objective, recon, dimensions = OPTIMIZATION_DIMENSIONS, closedTasks = [], roleStatus = '',
 }) {
   const openText = (openTasks || [])
     .map((t) => `- ${t.id} [${t.owner}] ${t.title}（状态 ${t.status}）验收: ${t.acceptance}`)
@@ -182,6 +185,9 @@ ${(dimensions || []).map((item, idx) => `${idx + 1}. ${item}`).join('\n')}
 
 # 上一轮结论
 ${history || '（这是第一轮）'}
+
+# 角色状态与反馈（派谁做、长期未派的角色是否恢复，由你结合用户诉求判断）
+${roleStatus || '（无）'}
 
 # 未闭合任务
 ${openText}

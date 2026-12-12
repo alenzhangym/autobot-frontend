@@ -577,6 +577,7 @@ export class Orchestrator extends EventEmitter {
         objective: this.config.objective,
         recon: reconBrief,
         closedTasks: this.closedTaskBrief(),
+        roleStatus: this.roleStatusBrief(round),
       });
       const result = await this.callLlm(round, 'plan', producer.id, system, user, {
         phase: 'plan',
@@ -740,6 +741,32 @@ export class Orchestrator extends EventEmitter {
       .filter((t) => t.status === 'done' || t.status === 'blocked')
       .slice(-limit)
       .map((t) => ({ id: t.id, owner: t.owner, title: t.title, status: t.status }));
+  }
+
+  /**
+   * 角色状态与反馈：每个角色的真实任务量、最近派活轮次、未闭合数、待回复提问，
+   * 以及长期未派活的标记。喂给制作人，让「做不做」由他结合用户诉求判断，
+   * 而不是靠系统把某个角色永久排除。
+   */
+  roleStatusBrief(round) {
+    const rotationRounds = Math.max(2, Number(this.config.roleRotationRounds) || 3);
+    const pending = this.bus.pendingQuestions();
+    return this.pack.executionOrder.map((roleId) => {
+      const role = this.pack.roles[roleId];
+      const own = [...this.tasks.values()].filter((t) => t.owner === roleId && !t.backfilled);
+      const lastRound = own.reduce((max, t) => Math.max(max, Number(t.roundCreated) || 0), 0);
+      const open = own.filter((t) => t.status !== 'done' && t.status !== 'failed').length;
+      const idle = round - lastRound;
+      const asks = pending.filter((q) => (q.recipients || []).includes(roleId)).length;
+      const flags = [];
+      if (!own.length) flags.push('从未派过真实任务');
+      else if (idle >= rotationRounds) flags.push(`已连续 ${idle} 轮未派任务`);
+      if (open) flags.push(`未闭合 ${open}`);
+      if (asks) flags.push(`待回复提问 ${asks}`);
+      const delivered = own.filter((t) => t.status === 'done').length;
+      return `- ${role.name}（${roleId}）：真实任务 ${own.length}（完成 ${delivered}），`
+        + `最近派活 ${lastRound ? `R${lastRound}` : '无'}${flags.length ? `，${flags.join('，')}` : ''}`;
+    }).join('\n');
   }
 
   normalizePlan(round, obj, openTasks, source) {
@@ -1011,6 +1038,21 @@ export class Orchestrator extends EventEmitter {
     }
     if (filled.length) {
       this.roundCtx.caveats.push(`计划未覆盖全部角色，已为 ${filled.join('、')} 补齐任务`);
+    }
+    // 长期未派活的角色若本轮仍被裁决不做，明确记录：让「做不做」可追溯，而不是系统默认排除。
+    const idleRounds = Math.max(2, Number(this.config.roleRotationRounds) || 3);
+    const idleNegated = [...(this.roundCtx.planNegatedRoles || [])]
+      .filter((roleId) => {
+        const last = [...this.tasks.values()]
+          .filter((t) => t.owner === roleId && !t.backfilled)
+          .reduce((max, t) => Math.max(max, Number(t.roundCreated) || 0), 0);
+        return round - last >= idleRounds;
+      })
+      .map((roleId) => (this.pack.roles[roleId] ? this.pack.roles[roleId].name : roleId));
+    if (idleNegated.length) {
+      this.roundCtx.caveats.push(
+        `制作人本轮裁决不做：${idleNegated.join('、')}（已连续 ${idleRounds} 轮以上未派任务，裁决依据见 decisions）`,
+      );
     }
 
     // 复用任务保持原 ID / 原依赖；新任务按本轮顺序编号。
