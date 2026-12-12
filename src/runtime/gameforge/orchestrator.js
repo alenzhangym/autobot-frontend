@@ -903,13 +903,31 @@ export class Orchestrator extends EventEmitter {
 
     // 计划必须覆盖全部执行角色：制作人漏派时由系统补齐，保证每个角色都有明确交付。
     // 已有未闭合任务的角色视为已覆盖，不再补一条重复任务。
-    // 例外：收口/复核轮（目标或计划明确「收口/收尾/无新增实施任务」）不补齐——
-    // 否则每次收口都会多出几份 run/ 模板文档，既不入 git 也没有实际收益。
-    // 收口/复核轮判定：本轮目标本身是收口段（如「T20 收口段…可收口」），
-    // 或计划为空且制作人声明收口——两种情况都只保留真实任务，不补模板任务。
-    const planText = `${goal}\n${Array.isArray(obj.decisions) ? obj.decisions.join('\n') : ''}`;
-    const closeoutRound = /收口|收尾|无新增实施任务|无需实施|仅复核/.test(goal)
-      || (raw.length === 0 && /收口|收尾|无新增实施任务|无需实施|仅复核/.test(planText));
+    // 例外：真正的收口/复核轮不补齐，否则会多出几份 run/ 模板文档，既不入 git 也没有实际收益。
+    // 收口轮判定只认「本轮标题即收口」：标题（首个非「第 N 轮」从句）写明收口/收尾，
+    // 或明确声明无新增实施任务/仅复核。像「…为第 3 轮决策收口判定供证」这种
+    // 在正文里提及收口的实施/修复轮不算收口轮，否则会被误跳过补齐。
+    const goalText = String(goal || '');
+    const clauses = goalText.split(/[：:——\n]/);
+    const genericLabel = /^\s*(第\s*[0-9一二三四五六七八九十]+\s*(轮|阶段)|round\s*\d+|r\d+)\s*$/i;
+    let goalTitle = clauses[0] || '';
+    if (genericLabel.test(goalTitle) && clauses[1]) goalTitle = clauses[1];
+    const closeoutTitle = /收口|收尾/.test(goalTitle)
+      || /无新增实施任务|无需实施|仅复核/.test(goalText);
+    // 「为…收口判定供证 / 供收口 / 禁止收口」是实施或修复轮提供的证据陈述，不是收口轮。
+    const evidenceForCloseout = /(供|支撑|作为).{0,8}收口|收口.{0,6}(供证|判据|依据)|(禁止|暂不|不可|不得)收口/.test(goalText);
+    const planDecisionText = Array.isArray(obj.decisions)
+      ? obj.decisions.map((d) => (typeof d === 'string' ? d : `${d?.key || ''} ${d?.value || ''}`)).join('\n')
+      : '';
+    // 计划为空时的兜底：只有决策里明确「无新增实施任务/本轮收口」或收口类决策 key 才算收口轮，
+    // 避免路线图里「收口时保留」这类叙述被当成收口声明。
+    const decisionHasCloseoutKey = Array.isArray(obj.decisions)
+      && obj.decisions.some((d) => d && typeof d === 'object' && /收口|收尾/.test(String(d.key || '')));
+    const decisionCloseout = raw.length === 0 && (
+      decisionHasCloseoutKey
+      || /无新增实施任务|无需实施|仅复核|本轮收口|进入收口|收口确认/.test(planDecisionText)
+    );
+    const closeoutRound = (closeoutTitle && !evidenceForCloseout) || decisionCloseout;
     const covered = new Set(selected.map((t) => t.owner));
     for (const task of this.tasks.values()) {
       if (isOpen(task)) covered.add(task.owner);
@@ -922,7 +940,8 @@ export class Orchestrator extends EventEmitter {
       // 既避免把 2 个任务的实施轮撑成 5 个模板任务，也不至于让空白计划只补 1 个。
       const backfillLimit = raw.length === 0 ? this.pack.essentialRoles.length : 2;
       // 宽度下限：非复审/收口轮尽量让任务覆盖多个角色（默认 3），避免长期只有 1-2 个角色在动。
-      const wideRound = !/复审|复核|审计|评估|收口/.test(goal);
+      // 只看标题与收口判定，正文里顺带提到「收口」的实施/修复轮仍按宽轮处理。
+      const wideRound = !closeoutRound && !/复审|复核|审计|评估|收口/.test(goalTitle);
       const minOwners = wideRound ? Math.max(1, Number(this.config.minTaskOwners) || 3) : 1;
       const ownerCount = () => new Set(selected.map((t) => t.owner)).size;
       // 只补核心角色（essentialRoles），其余角色有明确交付才派任务；
